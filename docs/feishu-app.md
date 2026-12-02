@@ -31,7 +31,7 @@
 | 用来做什么 | 命令 | 权限 |
 |---|---|---|
 | 草稿群里发卡片、在卡下回复、日报 | `im +messages-send --as bot`、`im +messages-reply --as bot` | `im:message`、`im:message:send_as_bot` |
-| 点完按钮把卡片改成结果 | `im messages patch` | `im:message:update` |
+| 点完按钮把卡片改成结果 | `api PATCH /open-apis/im/v1/messages/{message_id} --as bot` | `im:message:update` |
 | 你在原会话亲自回了：给草稿卡点个 ✅ | `im reactions create --as bot` | `im:message.reactions:write_only` |
 | 建草稿群（setup） | `im +chat-create --as bot` | `im:chat:create` |
 | 检查草稿群成员（doctor） | `im +chat-members-list --as bot` | `im:chat.members:read` |

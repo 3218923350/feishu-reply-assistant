@@ -145,7 +145,7 @@ const botReply = (msgId, md) => lark(['im', '+messages-reply', '--as', 'bot', '-
 // 交互卡：发、回在某张卡下、点完 / 有结果后原地改成结果
 const botSendCard = (c) => lark(['im', '+messages-send', '--as', 'bot', '--chat-id', DRAFT_CHAT, '--msg-type', 'interactive', '--content', JSON.stringify(c)], true);
 const botReplyCard = (msgId, c) => lark(['im', '+messages-reply', '--as', 'bot', '--message-id', msgId, '--msg-type', 'interactive', '--content', JSON.stringify(c)], true);
-const patchCard = (msgId, c) => lark(['im', 'messages', 'patch', '--as', 'bot', '--params', JSON.stringify({ message_id: msgId }), '--data', JSON.stringify({ content: JSON.stringify(c) })], true);
+const patchCard = (msgId, c) => lark(['api', 'PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(msgId)}`, '--as', 'bot', '--data', JSON.stringify({ content: JSON.stringify(c) })], true);
 // 开始处理就以我的身份在他那条消息上点「了解」(Get)：他知道在处理，我在会话里也看得到。点了就不撤（已经让人知道在做了）；同一个表情重复点是幂等的
 // 配置里 auto_react: false 就不点
 const react = (msgId) => cfg.autoReact && lark(['im', 'reactions', 'create', '--as', 'user', '--params', JSON.stringify({ message_id: msgId }), '--data', JSON.stringify({ reaction_type: { emoji_type: 'Get' } })])
@@ -159,7 +159,7 @@ function refreshCard(id, detail) {
   const it = state.items[id];
   if (!it?.ui || !OUTCOME_OF[it.status]) return; // 老的 markdown 卡改不了
   const label = it.status === 'sent' && it.auto ? '已直接发' : OUTCOME_OF[it.status]; // 没等我确认、带署名发出去的
-  patchCard(id, closedCard(it.orig, label, detail ?? (it.status === 'sent' ? it.sentText || it.draft : ''), { pending: pendingOf({ card: id }), watch: watchOf(it), watchHours: THREAD_FOLLOW_MS / 3600_000 })).catch((e) => log('ERR patch', e.message));
+  return patchCard(id, closedCard(it.orig, label, detail ?? (it.status === 'sent' ? it.sentText || it.draft : ''), { pending: pendingOf({ card: id }), watch: watchOf(it), watchHours: THREAD_FOLLOW_MS / 3600_000 })).catch((e) => log('ERR patch', id, e.message));
 }
 // 话题跟随在卡上的状态：群里发出去了才有（单聊不开话题）；我点过「不用盯了」就是 off
 const watchOf = (it) => (THREAD_FOLLOW_MS && it.status === 'sent' && inThread(it.orig) ? (it.unwatched ? 'off' : 'on') : null);

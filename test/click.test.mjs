@@ -76,6 +76,21 @@ test('「发出这句」：以我身份回原消息，不起办事', () => {
   assert.match(r.calls, /\+messages-reply --as user --message-id om_orig --text 直接去门户建 key/);
 });
 
+test('「不回」保存跳过状态并原地收起卡片，已跳过的卡也能重试刷新', () => {
+  for (const status of ['pending', 'dismissed']) {
+    const r = click({ status, kind: 'answer', draft: '收到' }, { draft: '收到' }, 'skip');
+    const st = JSON.parse(fs.readFileSync(path.join(r.dir, 'state.json'), 'utf8'));
+    assert.equal(st.items.om_card.status, 'dismissed');
+    const [line] = r.calls.trim().split('\n');
+    const prefix = 'lark api PATCH /open-apis/im/v1/messages/om_card --as bot --data ';
+    assert.ok(line.startsWith(prefix), r.calls);
+    const card = JSON.parse(JSON.parse(line.slice(prefix.length)).content);
+    assert.equal(card.header.text_tag_list[0].text.content, '已跳过');
+    assert.ok(card.body.elements.every((el) => el.tag !== 'form'));
+    assert.equal(r.calls.trim(), line);
+  }
+});
+
 test('有选项、什么都没勾就点「办勾选的」：不起办事，提示先勾', () => {
   const r = click({ kind: 'decision', draft: '', options: [{ id: 'a', label: '推迟改价', group: 'how' }, { id: 'b', label: '照常改价', group: 'how' }] }, { note: '' }, 'approve');
   assert.ok(!r.worked && !r.sentAsMe);
@@ -120,7 +135,7 @@ test('群里发出去的卡点「不用盯了」：这张卡发出的消息不�
   assert.deepEqual(Object.keys(st.threads), ['omt_2']);
   assert.ok(st.noFollow.om_sent1);
   assert.equal(st.items.om_card.unwatched, true);
-  assert.match(r.calls, /messages patch .*已不再盯这个话题/);
+  assert.match(r.calls, /api PATCH \/open-apis\/im\/v1\/messages\/om_card .*已不再盯这个话题/);
   assert.ok(!r.sentAsMe && !r.worked);
 });
 
