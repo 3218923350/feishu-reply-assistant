@@ -296,13 +296,27 @@ async function pollInbox() {
 // 这条消息之后我回过它 → 视为已处理（群里要引用/同话题/@发送人才算，见 lib/inbox.mjs）
 async function laterMessages(m) {
   const t0 = parseBJ(m.create_time);
-  const lists = [lark(['im', '+chat-messages-list', '--as', 'user', '--chat-id', m.chat_id, '--start', fmtBJ(t0),
-    '--order', 'desc', '--page-size', '50', '--no-reactions'])];
-  if (m.thread_id) lists.push(lark(['im', '+threads-messages-list', '--as', 'user', '--thread', m.thread_id, '--order', 'desc', '--page-size', '50', '--no-reactions']));
-  return (await Promise.all(lists)).map((d) => d.messages || []);
+  const main = await lark(['im', '+chat-messages-list', '--as', 'user', '--chat-id', m.chat_id, '--start', fmtBJ(t0),
+    '--order', 'desc', '--page-size', '50', '--no-reactions']);
+  const lists = [main.messages || []];
+  // 原消息可能是在出卡之后才被开了话题；消息搜索结果里的 thread_id 常常是空的，单独取一次原消息
+  let threadId = m.thread_id;
+  if (!threadId) {
+    try {
+      const got = await lark(['im', '+messages-mget', '--as', 'user', '--message-ids', m.message_id, '--no-reactions']);
+      threadId = got.messages?.[0]?.thread_id || null;
+    } catch (e) { log('ERR thread-id', e.message); }
+    threadId ||= (main.messages || []).find((x) => x.message_id === m.message_id)?.thread_id || null;
+  }
+  if (threadId) lists.push((await lark(['im', '+threads-messages-list', '--as', 'user', '--thread', threadId, '--order', 'desc', '--page-size', '50', '--no-reactions'])).messages || []);
+  return { lists, threadId };
 }
 // 我亲自回的（助手以我身份发的——先回的那句、直接发的、fr 发的——不算）。两个列表都是 --order desc
-const myOwnReplies = async (m) => { const sent = sentIds(recentEvents()); const lists = await laterMessages(m); return myReplies(m, lists.flat(), ME, lists).filter((x) => !sent.has(x.message_id)); };
+const myOwnReplies = async (m) => {
+  const sent = sentIds(recentEvents());
+  const { lists, threadId } = await laterMessages(m);
+  return myReplies({ ...m, thread_id: m.thread_id || threadId }, lists.flat(), ME, lists).filter((x) => !sent.has(x.message_id));
+};
 const alreadyReplied = async (m) => (await myOwnReplies(m)).length > 0;
 
 async function gatherContext(m) {
@@ -916,11 +930,11 @@ async function closeHandled() {
   for (const [id, it] of Object.entries(state.items)) {
     if (it.status !== 'pending' || !it.orig || it.orig.chat_id === DRAFT_CHAT || Date.now() - it.createdAt > 3 * 86400_000) continue;
     let mine;
-    try { mine = handledBy(it.orig, (await laterMessages(it.orig)).flat(), ME, sent, minuteBJ(it.createdAt)); } catch (e) { log('ERR close', e.message); continue; }
+    try { const { lists, threadId } = await laterMessages(it.orig); mine = handledBy(it.orig, lists.flat(), ME, sent, minuteBJ(it.createdAt), threadId); } catch (e) { log('ERR close', e.message); continue; }
     if (!mine.length || it.status !== 'pending') continue; // 查的时候我可能刚在卡下说了话
     it.status = 'handled';
     n++;
-    // 私聊里之后我说的都算，只留最先的几条；他后来又出了新卡、我回的是新卡的：actual 空、later 标上（复盘时跳过）
+    // 私聊里只有引用这条的才算；群里引用/同话题/@ 才算；他后来又出了新卡、我回的是新卡的：actual 空、later 标上（复盘时跳过）
     const own = ownReplies(it, state.items, mine);
     recordEvent('manual-reply', { card: id, orig: it.orig, draft: it.draft || '', actual: own.slice(0, 3).map((x) => x.content), ...(own.length ? {} : { later: true }) });
     outcome(id, it, 'self');
@@ -931,7 +945,7 @@ async function closeHandled() {
   // 判了「不用回」、我却自己回了：判错了，记下来进日报（只看一天内的；同一个人后来又出了卡的，回的算那张卡的）
   for (const [id, sk] of Object.entries(state.skipped)) {
     let mine;
-    try { mine = handledBy(sk.orig, (await laterMessages(sk.orig)).flat(), ME, sent, minuteBJ(sk.at)); } catch (e) { log('ERR close', e.message); continue; }
+    try { const { lists, threadId } = await laterMessages(sk.orig); mine = handledBy(sk.orig, lists.flat(), ME, sent, minuteBJ(sk.at), threadId); } catch (e) { log('ERR close', e.message); continue; }
     if (!mine.length) continue;
     delete state.skipped[id];
     n++;

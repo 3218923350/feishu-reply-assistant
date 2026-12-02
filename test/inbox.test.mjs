@@ -22,8 +22,9 @@ test('别人的消息、或比这条早的我的消息 → 不算', () => {
   assert.equal(repliedTo(m, [{ ...mine({ reply_to: 'om_q' }), sender: { id: 'ou_x' } }], ME), false);
   assert.equal(repliedTo(m, [mine({ reply_to: 'om_q', create_time: '2026-10-22 21:19' })], ME), false);
 });
-test('私聊主消息流里我之后说过话 → 已回复', () => {
-  assert.equal(repliedTo({ ...m, chat_type: 'p2p' }, [mine({})], ME), true);
+test('私聊主消息流里：只有明确引用这条才算回过，后面聊别的不算', () => {
+  assert.equal(repliedTo({ ...m, chat_type: 'p2p' }, [mine({})], ME), false);
+  assert.equal(repliedTo({ ...m, chat_type: 'p2p' }, [mine({ reply_to: 'om_q' })], ME), true);
 });
 test('私聊话题里别把另一个话题的回复算成已回复；同话题或引用才算', () => {
   const q = { ...m, chat_type: 'p2p', thread_id: 'omt_a' };
@@ -59,7 +60,7 @@ test('shouldDraft：已有这条消息的草稿 → 不再起草', () => {
 import { myReplies, isAck, skipAck, nextBatches, burstKey } from '../lib/inbox.mjs';
 
 test('myReplies：返回算作回复的那几条我的消息', () => {
-  const r = myReplies({ ...m, chat_type: 'p2p' }, [mine({ message_id: 'om_a' }), { ...mine({}), sender: { id: 'ou_x' } }], ME);
+  const r = myReplies({ ...m, chat_type: 'p2p' }, [mine({ message_id: 'om_a', reply_to: 'om_q' }), { ...mine({}), sender: { id: 'ou_x' } }], ME);
   assert.deepEqual(r.map((x) => x.message_id), ['om_a']);
 });
 
@@ -92,15 +93,29 @@ test('shouldDraft：连发合并起草过的消息（burst 里的）也不再起
 import { handledBy, ownReplies } from '../lib/inbox.mjs';
 test('handledBy：卡片发出后我在原会话亲自回的才算；助手替我发的、卡片之前的不算', () => {
   const orig = { message_id: 'om_q', chat_type: 'p2p', create_time: '2026-10-23 11:34', sender_id: 'ou_u1' };
-  const msgs = [mine({ message_id: 'om_old', create_time: '2026-10-23 11:35' }), mine({ message_id: 'om_fr', create_time: '2026-10-23 11:56' }),
-    mine({ message_id: 'om_me', create_time: '2026-10-23 11:58', content: '收到' })];
+  const msgs = [mine({ message_id: 'om_old', create_time: '2026-10-23 11:35' }), mine({ message_id: 'om_fr', create_time: '2026-10-23 11:56', reply_to: 'om_q' }),
+    mine({ message_id: 'om_me', create_time: '2026-10-23 11:58', reply_to: 'om_q', content: '收到' })];
   assert.deepEqual(handledBy(orig, msgs, ME, new Set(['om_fr']), '2026-10-23 11:37').map((x) => x.message_id), ['om_me']);
   // lark-cli 按时间倒序给；返回按时间正序（先回的在前），记「我实际怎么回的」取前几条
-  const desc = [mine({ message_id: 'om_2', create_time: '2026-10-23 12:00' }), mine({ message_id: 'om_1', create_time: '2026-10-23 11:58' })];
+  const desc = [mine({ message_id: 'om_2', create_time: '2026-10-23 12:00', reply_to: 'om_q' }), mine({ message_id: 'om_1', create_time: '2026-10-23 11:58', reply_to: 'om_q' })];
   assert.deepEqual(handledBy(orig, desc, ME, new Set(), '2026-10-23 11:37').map((x) => x.message_id), ['om_1', 'om_2']);
   // 群里：orig 只有 sender_id，也能按「@ 了发送人」认
   const g = { ...orig, chat_type: 'group' };
   assert.deepEqual(handledBy(g, [mine({ message_id: 'om_at', create_time: '2026-10-23 11:58', mentions: [{ id: 'ou_u1' }] })], ME, new Set(), '2026-10-23 11:37').map((x) => x.message_id), ['om_at']);
+});
+
+test('handledBy：私聊主消息流里聊别的事不算回过这条；明确引用这条才算', () => {
+  const orig = { message_id: 'om_q', chat_type: 'p2p', create_time: '2026-10-22 21:20', sender_id: 'ou_u10' };
+  const later = { message_id: 'om_r', chat_type: 'p2p', create_time: '2026-10-22 21:25', content: '另外一件事', sender: { id: ME } };
+  assert.deepEqual(handledBy(orig, [later], ME, new Set(), '2026-10-22 21:20'), []);
+  assert.deepEqual(handledBy(orig, [{ ...later, reply_to: 'om_q' }], ME, new Set(), '2026-10-22 21:20').map((x) => x.message_id), ['om_r']);
+});
+
+test('handledBy：出卡后原消息才被开话题 → 话题里的回复也算回过；主消息流里别的话不算', () => {
+  const orig = { message_id: 'om_q', chat_type: 'p2p', create_time: '2026-10-22 21:20', sender_id: 'ou_u10' };
+  const inThread = { message_id: 'om_t', chat_type: 'p2p', create_time: '2026-10-22 21:25', thread_id: 'omt_x', content: '话题里回他', sender: { id: ME } };
+  assert.deepEqual(handledBy(orig, [inThread], ME, new Set(), '2026-10-22 21:20', 'omt_x').map((x) => x.message_id), ['om_t']);
+  assert.deepEqual(handledBy(orig, [inThread], ME, new Set(), '2026-10-22 21:20').map((x) => x.message_id), []); // 没取到 threadId 时不误认
 });
 
 // 10-23 私聊：同一个同事连着问了 4 件事（4 张卡），我之后回的一句被记到了 4 张卡上，「草稿 vs 我实际怎么回的」配错了
@@ -124,7 +139,7 @@ test('isAck：只有 @ 没有别的字是在叫我，不算纯确认', () => {
 // 对方报错，我先回了句「我看看」：助手查完不能因为「已回复」就把草稿扔了
 test('myReplies：「我看看 / 稍等 / 我查一下」这种占位不算回过；带了实际内容的算', () => {
   const p2p = { ...m, chat_type: 'p2p' };
-  for (const t of ['我看看', '我看一下哈', '稍等', '好 我查下', '收到 我看看', '马上']) assert.deepEqual(myReplies(p2p, [mine({ content: t })], ME), [], t);
-  assert.equal(myReplies(p2p, [mine({ content: '我看看 怀疑是模型自己的内容审核' })], ME).length, 1);
-  assert.equal(myReplies(p2p, [mine({ content: '我看看' }), mine({ message_id: 'om_r2', content: '查清楚了，是 WebSearch 发的 thinking=disabled' })], ME).length, 1);
+  for (const t of ['我看看', '我看一下哈', '稍等', '好 我查下', '收到 我看看', '马上']) assert.deepEqual(myReplies(p2p, [mine({ reply_to: 'om_q', content: t })], ME), [], t);
+  assert.equal(myReplies(p2p, [mine({ reply_to: 'om_q', content: '我看看 怀疑是模型自己的内容审核' })], ME).length, 1);
+  assert.equal(myReplies(p2p, [mine({ reply_to: 'om_q', content: '我看看' }), mine({ message_id: 'om_r2', reply_to: 'om_q', content: '查清楚了，是 WebSearch 发的 thinking=disabled' })], ME).length, 1);
 });

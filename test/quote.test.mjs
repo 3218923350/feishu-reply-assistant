@@ -67,7 +67,7 @@ test('出了卡、我在原会话自己回了：卡片收起，记下草稿 vs �
   const now = Date.now();
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ lastPollAt: now, lastConfirmAt: now, seen: {}, queue: [],
     items: { om_card: { orig, draft: '在开了，稍等', status: 'pending', createdAt: now - 60_000, ui: 'card' } } }));
-  const mine = { message_id: 'om_mine', chat_id: 'oc_p', create_time: '2099-01-01 00:00', content: '开好了', sender: { id: 'ou_me', name: '张三' } };
+  const mine = { message_id: 'om_mine', chat_id: 'oc_p', create_time: '2099-01-01 00:00', content: '开好了', reply_to: 'om_in', sender: { id: 'ou_me', name: '张三' } };
   const lark = path.join(dir, 'lark');
   fs.writeFileSync(lark, `#!/bin/bash
 case "$*" in
