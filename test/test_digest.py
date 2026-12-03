@@ -15,6 +15,17 @@ class SummarizeChanges(unittest.TestCase):
         self.assertEqual(added, ['中文标题'])
         self.assertEqual(updated, ['x 的卡'])
 
+class StaleClosed(unittest.TestCase):
+    def test_only_closed_older_than_a_week(self):
+        from digest import stale_closed
+        wy = Path(tempfile.mkdtemp())
+        for f, status, updated in [('open/old-done.md', 'done', '2026-11-01'), ('inbox/open/old-sup.md', 'superseded', '2026-10-20'),
+                                   ('open/new-done.md', 'done', '2026-11-10'), ('open/old-open.md', 'overdue', '2026-10-01')]:
+            (wy / f).parent.mkdir(parents=True, exist_ok=True)
+            (wy / f).write_text(f'---\ntitle: t\nstatus: {status}\nupdated: {updated}\n---\nbody\n')
+        got = sorted(p.name for p in stale_closed(wy, dt.date(2026, 11, 12)))
+        self.assertEqual(got, ['old-done.md', 'old-sup.md'])
+
 class CostSummary(unittest.TestCase):
     def test_cost_summary(self):
         now = 1_800_000_000_000

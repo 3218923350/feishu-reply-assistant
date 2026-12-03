@@ -236,3 +236,23 @@ test('收起的卡：群里发出去的显示「在盯这个话题」和「不�
   assert.match(off, /已不再盯这个话题/); assert.ok(!off.includes('"name":"unwatch"'));
   assert.ok(!JSON.stringify(closedCard(o, '已发送', '收到')).includes('盯'));
 });
+
+test('出卡前我已经在原会话回了：卡上标一句我回了什么，按钮照常', () => {
+  const o = { sender_name: '李四', chat_name: null, content: '帮我开一下', link: '' };
+  const c = draftCard(o, { kind: 'answer', draft: '开好了', summary: '开通', replied: '我晚点看' });
+  assert.match(JSON.stringify(c), /卡出来之前你已经在原会话回了：我晚点看/);
+  assert.ok(JSON.stringify(c).includes('"send"'));
+});
+
+test('开群跟进：配了 feishu-orca 才在起草卡 / 报告卡底下出「开群跟进」（回调按钮，点了不提交表单）；收起的卡写「转到群里跟」', () => {
+  const res = { kind: 'answer', summary: '申请入口', draft: '直接去门户建' };
+  assert.ok(!buttons(draftCard(o, res)).some(([n]) => n === 'group'));
+  const g = find(draftCard(o, res, null, { group: true }), (x) => x.tag === 'button' && x.name === 'group')[0];
+  assert.equal(g.text.content, '开群跟进');
+  assert.deepEqual(g.behaviors, [{ type: 'callback', value: { action: 'group' } }]);
+  assert.ok(buttons(reportCard(o, { state: 'done', did: '开好了' }, [], 's1', { group: true })).some(([n]) => n === 'group'));
+  assert.ok(!buttons(reportCard(o, { state: 'done', did: '开好了' }, [], 's1')).some(([n]) => n === 'group'));
+  const closed = closedCard(o, '转到群里跟', '在群里跟：钱二：申请入口');
+  assert.equal(closed.header.template, 'blue');
+  assert.equal(parseClick({ operator_id: 'ou_me', action_tag: 'button', action_name: 'group', message_id: 'om_c', event_id: 'e' }, 'ou_me').action, 'group');
+});

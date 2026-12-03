@@ -114,6 +114,12 @@ def self_handled(d):
              for x in items if why.get(x['n'], {}).get('reason') in ('查错或跑偏', '判了不用回')]
     return head + ('\n**查错或跑偏 / 判了不用回的**\n' + '\n'.join(wrong) if wrong else '')
 
+def stale_closed(wy, today):
+    """结了 7 天以上的事项：结案记录留在 git 历史里，留在库里只会被检索当成现状"""
+    week_ago = (today - dt.timedelta(days=7)).isoformat()
+    return [p for d in ('open', 'inbox/open') for p in sorted((wy / d).glob('*.md'))
+            if meta(p).get('status') in ('done', 'superseded') and str(meta(p).get('updated', '')) < week_ago]
+
 def main(day, status):
     cfg = fra_config.load_or_exit()
     WY, DIGESTS, COMMITS = Path(cfg['memory_dir']), Path(cfg['home']) / 'digests', Path(cfg['home']) / 'commitments.jsonl'
@@ -126,6 +132,10 @@ def main(day, status):
             p.write_text(p.read_text().replace('\nstatus: open\n', '\nstatus: overdue\n', 1)); overdue.append(m['title'])
     if overdue:
         git(WY, 'add', '-A', '--', 'open'); git(WY, 'commit', '-q', '-m', f'到期：{len(overdue)} 条')
+    stale = stale_closed(WY, dt.date.today())
+    if stale:
+        for p in stale: p.unlink()
+        git(WY, 'add', '-A', '--', 'open', 'inbox/open'); git(WY, 'commit', '-q', '-m', f'删除结案超过 7 天的事项：{len(stale)} 条')
 
     added, updated = summarize_changes(git(WY, 'log', '--since=24 hours ago', '--name-status', '--format='), WY)
     pending = json.loads(subprocess.run([MEM, 'review', '--json'], capture_output=True, text=True).stdout or '[]')

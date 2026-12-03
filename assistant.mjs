@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prefetch } from './lib/prefetch.mjs';
-import { burstKey, handledBy, myReplies, nextBatches, ownReplies, settle, shouldDraft, skipAck, watchedThreadReply } from './lib/inbox.mjs';
+import { burstKey, handledBy, myReplies, nextBatches, ownReplies, pruneSeen, settle, shouldDraft, skipAck, unseen, watchedThreadReply } from './lib/inbox.mjs';
 import { DRAFT_PERMS, EXEC_DENY } from './lib/tools.mjs';
 import { parseReview } from './lib/review.mjs';
 import { apiError, approvePrompt, chunk, claim, isExternalDenied, isVerified, manualNotice, owner, retryPrompt, route, threadReplies, wakePrompt, workPrompt } from './lib/commands.mjs';
@@ -21,9 +21,11 @@ import { sendExternal } from './lib/desktopsend.mjs';
 import { BIN, ConfigError, botEnv, fill, loadConfig } from './lib/config.mjs';
 import { readJsonl } from './lib/jsonl.mjs';
 import { makeAlerter } from './lib/alert.mjs';
+import { createOutbox, outboxKey, OutboxUnknown } from './lib/outbox.mjs';
 import { launcherFor, orcaBin } from './lib/orca.mjs';
 import { alive, lastTalkAt, launchWork, staleWork, workCostOnce, workProcs } from './lib/work.mjs';
 import { ackAllowed, autoSendable, msgArgs, signed, unfinished } from './lib/autosend.mjs';
+import { fmtUntil, mute, muteCommand, muteUntil, readMutes, unmute } from './lib/mute.mjs';
 import { origResources, plainLinks, repoFor, startPrompt, taskByCard, taskFrom, taskState, taskText, worktreeName } from './lib/tasks.mjs';
 
 let cfg;
@@ -54,7 +56,7 @@ const PROMPT = fill(fs.readFileSync(new URL('./prompt.md', import.meta.url), 'ut
 const POLL_MS = 90_000; // 扫收件箱
 const CONFIRM_MS = 20_000; // 扫草稿群
 const THREAD_FOLLOW_MS = cfg.followThreadMs; // 群里发出去的话题自动跟多久（配置 follow_thread_hours，默认 6 小时，0 = 不跟）
-const OVERLAP_MS = 10 * 60_000; // 两次扫描时间窗重叠，防漏
+const OVERLAP_MS = 60 * 60_000; // 两次扫描时间窗重叠，防漏：飞书搜索有时要 10 分钟以上才搜得到（11-12 漏了一半私聊），见过的按 seen 去重
 const FIRST_LOOKBACK_MS = 60 * 60_000; // 首次启动回看
 const MAX_PARALLEL = cfg.maxParallel; // 同时跑的 claude 数（起草不限轮数，难的要查很久，别让它把简单的堵在后面；配置 max_parallel）
 const CLAUDE_TIMEOUT_MS = 15 * 60_000; // 抽记忆
@@ -107,9 +109,12 @@ state.threads ||= {}; // 助手发过消息、且要跟随回复的已知话题
 state.threadLookups ||= {}; // message_id -> { thread_id, at }，避免每轮重复查
 state.noFollow ||= {}; // 我点了「不用盯了」的：发出去的 message_id -> 时间，话题不登记、已登记的删掉
 state.skipped ||= {}; // 判了「不用回」的：message_id -> { orig, summary, at }。之后我自己回了，记一条 manual-reply（不然判错的永远看不到）
+// 比这更早发的消息当见过（lib/inbox.mjs unseen）。升级前的 seen 只留 3 天：从还记得的最早一条算起，再早的早就忘了
+state.seenFloor ??= Object.values(state.seen).reduce((a, t) => Math.min(a, t), Infinity) - 1;
+if (!Number.isFinite(state.seenFloor)) state.seenFloor = 0;
 function saveState() {
   const now = Date.now();
-  for (const [k, t] of Object.entries(state.seen)) if (now - t > 3 * 86400_000) delete state.seen[k];
+  state.seenFloor = pruneSeen(state.seen, state.seenFloor, now);
   for (const [k, it] of Object.entries(state.items)) if (now - it.createdAt > 14 * 86400_000) delete state.items[k];
   for (const [k, t] of Object.entries(state.threads)) if (now - (t.created_at || 0) > THREAD_FOLLOW_MS) delete state.threads[k];
   for (const [k, t] of Object.entries(state.threadLookups)) if (now - (t?.at || 0) > 3 * 86400_000) delete state.threadLookups[k];
@@ -140,11 +145,15 @@ async function lark(args, asBot = false, cwd = DIR) {
   return j.data;
 }
 
-const botSend = (md) => lark(['im', '+messages-send', '--as', 'bot', '--chat-id', DRAFT_CHAT, '--markdown', md], true);
-const botReply = (msgId, md) => lark(['im', '+messages-reply', '--as', 'bot', '--message-id', msgId, '--markdown', md], true);
-// 交互卡：发、回在某张卡下、点完 / 有结果后原地改成结果
-const botSendCard = (c) => lark(['im', '+messages-send', '--as', 'bot', '--chat-id', DRAFT_CHAT, '--msg-type', 'interactive', '--content', JSON.stringify(c)], true);
-const botReplyCard = (msgId, c) => lark(['im', '+messages-reply', '--as', 'bot', '--message-id', msgId, '--msg-type', 'interactive', '--content', JSON.stringify(c)], true);
+// 发消息都走 outbox（lib/outbox.mjs）：固定幂等键、先落盘再发、能重试的错当场重试，超时或重启后再发也不会多出一条
+const outbox = createOutbox({ file: `${DIR}/outbox.json`, call: (args, rec) => lark(args, rec.asBot, rec.cwd || DIR), log });
+const deliver = (key, args, { asBot = false, cwd, background = false, what } = {}) => outbox.send({ key, args, asBot, cwd, what }, { background });
+// 草稿群里的提示：发不成留着后台接着发，不抛。cause：触发这句提示的消息 / 点击，同一个 cause 同一句话只发一次；没有就每次都是新的一条
+const botSend = (md, cause) => deliver(outboxKey('bot-send', DRAFT_CHAT, cause ?? crypto.randomUUID(), md), ['im', '+messages-send', '--as', 'bot', '--chat-id', DRAFT_CHAT, '--markdown', md], { asBot: true, background: true, what: 'notice' });
+const botReply = (msgId, md, cause) => deliver(outboxKey('bot-reply', msgId, cause ?? crypto.randomUUID(), md), ['im', '+messages-reply', '--as', 'bot', '--message-id', msgId, '--markdown', md], { asBot: true, background: true, what: 'notice' });
+// 交互卡：发、回在某张卡下、点完 / 有结果后原地改成结果。要拿 message_id 接着用，当场发不成就抛；key 由调用方按「哪件事的哪张卡」给
+const botSendCard = (c, key = crypto.randomUUID()) => deliver(outboxKey('card', key), ['im', '+messages-send', '--as', 'bot', '--chat-id', DRAFT_CHAT, '--msg-type', 'interactive', '--content', JSON.stringify(c)], { asBot: true, what: 'card' });
+const botReplyCard = (msgId, c, key = crypto.randomUUID()) => deliver(outboxKey('card', msgId, key), ['im', '+messages-reply', '--as', 'bot', '--message-id', msgId, '--msg-type', 'interactive', '--content', JSON.stringify(c)], { asBot: true, what: 'card' });
 const patchCard = (msgId, c) => lark(['im', 'messages', 'patch', '--as', 'bot', '--params', JSON.stringify({ message_id: msgId }), '--data', JSON.stringify({ content: JSON.stringify(c) })], true);
 // 开始处理就以我的身份在他那条消息上点「了解」(Get)：他知道在处理，我在会话里也看得到。点了就不撤（已经让人知道在做了）；同一个表情重复点是幂等的
 // 配置里 auto_react: false 就不点
@@ -154,7 +163,7 @@ const jsonl = (f) => readJsonl(f, { onBad: (l) => log('ERR jsonl', f, l.slice(0,
 const readCommits = () => jsonl(COMMITS);
 const appendCommit = (r) => fs.appendFileSync(COMMITS, JSON.stringify(r) + '\n');
 const pendingOf = (q) => openCommitments(readCommits(), q).map((r) => `${r.what}（对${r.toName}）`);
-const OUTCOME_OF = { sent: '已发送', dismissed: '已跳过', working: '在办', superseded: '有新版本', handled: '已在原会话回', manual: '已手动发' };
+const OUTCOME_OF = { sent: '已发送', dismissed: '已跳过', working: '在办', superseded: '有新版本', handled: '已在原会话回', manual: '已手动发', grouped: '转到群里跟' };
 function refreshCard(id, detail) {
   const it = state.items[id];
   if (!it?.ui || !OUTCOME_OF[it.status]) return; // 老的 markdown 卡改不了
@@ -239,13 +248,33 @@ async function pollKnownThreads(now) {
       for (const m of d.messages || []) {
         const ts = parseBJ(m.create_time);
         if (ts > latest) latest = ts;
-        if (!watchedThreadReply(m, t, state.seen, ME)) continue;
+        if (!watchedThreadReply(m, t, state.seen, ME, state.seenFloor)) continue;
         if (ts < (t.last_seen_at || t.baseline_at || now) - 60_000) continue;
         out.push({ ...m, chat_id: t.chat_id, chat_type: t.chat_type, chat_name: t.chat_name, thread_id: t.thread_id, known_thread: true });
       }
       t.last_seen_at = latest; t.last_checked_at = now; t.updated_at = now;
     } catch (e) { log('ERR thread', t.thread_id, e.message); }
   }
+  return out;
+}
+
+// 最近活跃的会话直接拉消息：飞书搜索要很久才搜得到，实测有私聊和群里的 @我 过了 75 分钟还不在搜索里；
+// 会话列表按活跃时间排是实时的。搜索留着兜底（排不进前面的会话、话题里的回复）
+const ACTIVE_CHATS = 20;
+async function pollActiveChats(since) {
+  let chats;
+  try { chats = (await lark(['im', '+chat-list', '--as', 'user', '--types', 'p2p,group', '--sort', 'active_time', '--page-size', String(ACTIVE_CHATS)])).chats || []; }
+  catch (e) { log('ERR active-chats', e.message); return []; }
+  const out = [], todo = chats.filter((c) => c.chat_id !== DRAFT_CHAT);
+  await Promise.all(Array.from({ length: 5 }, async () => { // 同时最多 5 个 lark-cli，别一下开 20 个连接
+    for (let c; (c = todo.shift());) {
+      try {
+        const d = await lark(['im', '+chat-messages-list', '--as', 'user', '--chat-id', c.chat_id, '--start', fmtBJ(since), '--order', 'desc', '--page-size', '50', '--no-reactions']);
+        const p2p = c.chat_mode === 'p2p';
+        for (const m of d.messages || []) out.push({ ...m, chat_id: c.chat_id, chat_type: p2p ? 'p2p' : 'group', ...(p2p ? {} : { chat_name: c.name }) });
+      } catch (e) { log('ERR active-chat', c.chat_id, e.message); }
+    }
+  }));
   return out;
 }
 
@@ -272,15 +301,17 @@ async function pollInbox() {
     } catch (e) { log('ERR followup-chat', c.chat_id, e.message); }
   }
   const knownThreads = await pollKnownThreads(now);
+  const active = await pollActiveChats(since);
   state.lastPollAt = now;
 
-  const fresh = [];
-  for (const m of [...atMe, ...p2p, ...inChats, ...knownThreads]) {
-    if (state.seen[m.message_id]) continue;
-    if (m.sender?.id === ME) continue;
+  const fresh = [], mutes = readMutes(DIR, now);
+  for (const m of [...atMe, ...p2p, ...active, ...inChats, ...knownThreads]) {
+    if (!unseen(state.seen, m, state.seenFloor)) continue;
+    if (m.sender?.id === ME || cfg.ignoreSenders.includes(m.sender?.id)) continue; // 自己的机器人（比如 feishu-orca 做完 @我）不是别人找我
     if (m.sender?.sender_type !== 'user' && m.chat_type === 'p2p') continue; // 机器人在群里 @我 要处理：有人用自己的 agent 以机器人身份发消息（比如某同事让自己的 CLI 发消息）；卡片由下面 msg_type 那行挡掉
     if (m.chat_id === DRAFT_CHAT) continue;
     if (['system', 'interactive', 'sticker', 'share_chat', 'share_user'].includes(m.msg_type)) continue;
+    if (mutes[m.chat_id]) { state.seen[m.message_id] = now; log('muted', `${m.sender?.name} @ ${m.chat_name || 'p2p'}`, m.message_id); continue; } // 静音中（交给别的 AI 盯了）：当见过，解除后也不补
     const f = matchFollowup(m, followups, now); // 在等这个人回复：叫醒原会话，不另起草
     if (f) { state.seen[m.message_id] = now; react(m.message_id); wake(f, m).catch((e) => log('ERR wake', e.message)); continue; }
     if (m.chat_type !== 'p2p' && !m.known_thread && !(m.mentions || []).some((x) => x.id === ME)) continue; // 已知话题只看原收件人；其他群消息仍要 @我
@@ -388,7 +419,8 @@ async function postDraft(item, res, replyTo) {
   const kind = res.kind === 'decision' && res.draft?.trim() ? 'answer' : res.kind; // 拍板后有了草稿就按草稿展示
   const files = (res.files || []).filter((f) => fs.existsSync(f));
   const view = { type: 'draft', orig: m, res: { ...res, kind, files, acked: acks.get(m.message_id) || null }, shadow: res.shadow };
-  const d = replyTo ? await botReplyCard(replyTo, renderView(view)) : await botSendCard(renderView(view));
+  const key = `draft:${m.message_id}:${res.session}`; // 同一次起草只出一张卡：发卡超时重试、处理失败重来都不会多出一张
+  const d = replyTo ? await botReplyCard(replyTo, renderView(view), key) : await botSendCard(renderView(view), key);
   state.items[d.message_id] = { orig: m, kind, draft: res.draft, session: res.session, cwd: res.cwd, used_memories: res.used_memories || [], files,
     status: 'pending', createdAt: Date.now(), ui: 'card', shadow: res.shadow, options: res.options || [], draft_after: res.draft_after || '', view };
   if (res.shadow) recordEvent('shadow', { card: d.message_id, orig: m, draft: res.draft, ...res.shadow });
@@ -400,12 +432,14 @@ async function postDraft(item, res, replyTo) {
 }
 // 卡怎么画存在 item.view 里：拦承诺时要带着警告原样重画
 function renderView(view, { draft, warning = [], pending = [] } = {}) {
-  if (view.type === 'report') return reportCard(view.orig, { ...view.rep, ...(draft != null ? { draft } : {}) }, view.receipts, view.session, { warning, pending, log: view.log, watch: reportWatch(view), watchHours: THREAD_FOLLOW_MS / 3600_000 });
-  return draftCard(view.orig || view.res.orig, { ...view.res, ...(draft != null ? { draft } : {}) }, view.shadow, { warning, live: cfg.autoSend });
+  const group = !!cfg.feishuOrcaHome;
+  if (view.type === 'report') return reportCard(view.orig, { ...view.rep, ...(draft != null ? { draft } : {}) }, view.receipts, view.session, { warning, pending, log: view.log, watch: reportWatch(view), watchHours: THREAD_FOLLOW_MS / 3600_000, group });
+  return draftCard(view.orig || view.res.orig, { ...view.res, ...(draft != null ? { draft } : {}) }, view.shadow, { warning, live: cfg.autoSend, group });
 }
 const origKey = (o) => burstKey({ chat_id: o.chat_id, sender: { id: o.sender_id }, thread_id: o.thread_id });
 
-const BUSY = { sent: '这条已经发过了', sending: '正在发，稍等', manual: '这条是外部群，要你手动发（草稿就在卡片上）', dismissed: '这条已经跳过了', superseded: '这条有新版本了，在最新那张卡下说' };
+const BUSY = { sent: '这条已经发过了', sending: '正在发，稍等', manual: '这条是外部群，要你手动发（草稿就在卡片上）', dismissed: '这条已经跳过了', superseded: '这条有新版本了，在最新那张卡下说',
+  unknown: '这条没确认发没发出去，去会话里看一眼，别重发' };
 
 async function pollConfirm() {
   const now = Date.now();
@@ -416,37 +450,52 @@ async function pollConfirm() {
   state.lastConfirmAt = now; // 两边都拉成功才往前推，拉失败下一轮从原来的时间重拉，我的话不会丢
   const byFr = sentIds(recentEvents());
   for (const x of [...(d.messages || []), ...threads]) {
-    if (x.sender?.id !== ME || state.seen[x.message_id] || byFr.has(x.message_id)) continue;
+    if (x.sender?.id !== ME || !unseen(state.seen, x, state.seenFloor) || byFr.has(x.message_id)) continue;
     state.seen[x.message_id] = now;
     const item = x.reply_to && state.items[x.reply_to];
     const digest = !item && x.reply_to && readDigest(x.reply_to);
-    if (digest) { handleReview(x.reply_to, digest, x).catch((e) => { log('ERR review', e.message); botReply(x.reply_to, `❌ ${e.message}`).catch(() => {}); }); continue; }
-    if (!item) { botReply(x.message_id, '要处理哪条？在那张卡片下（引用或话题里）说').catch(() => {}); continue; }
+    const say = (md) => botReply(x.reply_to, md, x.message_id).catch(() => {}); // 回在这张卡下，因为我这句话（同一句话只回一次）
+    if (digest) { handleReview(x.reply_to, digest, x).catch((e) => { log('ERR review', e.message); say(`❌ ${e.message}`); }); continue; }
+    if (!item) { botReply(x.message_id, '要处理哪条？在那张卡片下（引用或话题里）说', x.message_id).catch(() => {}); continue; }
     const text = (x.content || '').trim();
+    const mc = muteCommand(text);
+    if (mc) { say(muteChat(item.orig, mc)); continue; }
     if (item.status === 'handled') item.status = 'pending'; // 自动收起的卡，我又在下面说话了：接着办
     if (item.status === 'working') { // 这轮还在办：记下，办完接着处理
       (item.queued ||= []).push({ kind: 'say', text });
-      botReply(x.reply_to, '收到，这轮办完接着处理').catch(() => {});
+      say('收到，这轮办完接着处理');
       continue;
     }
     if (/^(不用盯了|别盯了|不盯了|不用跟了)$/.test(text.replace(/\s/g, ''))) { unwatch(x.reply_to, item).catch((e) => log('ERR unwatch', e.message)); continue; }
     const taskCmd = text.match(/^(?:加入?任务|记成任务|加到任务)[\s：:，,]*([\s\S]*)$/);
-    if (taskCmd) { addTask(item, x.reply_to, taskCmd[1].trim()).catch((e) => { log('ERR task', e.message); botReply(x.reply_to, `❌ ${e.message}`).catch(() => {}); }); continue; }
+    if (taskCmd) { addTask(item, x.reply_to, taskCmd[1].trim()).catch((e) => { log('ERR task', e.message); say(`❌ ${e.message}`); }); continue; }
     if (item.status === 'manual' && /^(重发|重试|再发一次|再试一次)$/.test(text.replace(/\s/g, ''))) { // 外部会话没发出去的：再用网页版试一次
       item.status = 'pending';
-      sendReply(item, x.reply_to).catch((e) => { log('ERR resend', e.message); botReply(x.reply_to, `❌ ${e.message}`).catch(() => {}); });
+      sendReply(item, x.reply_to).catch((e) => { log('ERR resend', e.message); say(`❌ ${e.message}`); });
       continue;
     }
-    if (item.status !== 'pending') { botReply(x.reply_to, BUSY[item.status] || `这条状态是 ${item.status}`).catch(() => {}); continue; }
-    handleCommand(item, x.reply_to, text).catch((e) => { log('ERR cmd', e.message); botReply(x.reply_to, `❌ ${e.message}`).catch(() => {}); });
+    if (item.group) { say(`这件事转到群里跟了，去群里说：[打开群](${chatLink(item.group)})`); continue; }
+    if (item.status !== 'pending') { say(BUSY[item.status] || `这条状态是 ${item.status}`); continue; }
+    handleCommand(item, x.reply_to, text).catch((e) => { log('ERR cmd', e.message); say(`❌ ${e.message}`); });
   }
   saveState();
   checkExpiredFollowups();
 }
 
+// 卡下说「静音 2h」「取消静音」：这个会话一段时间不起草（交给别的 AI 盯了）
+function muteChat(o, mc) {
+  const name = o.chat_type === 'p2p' ? `和${o.sender_name}的私聊` : `群「${o.chat_name || o.chat_id}」`;
+  if (mc.do === 'unmute') return unmute(DIR, o.chat_id) ? `🔔 ${name}取消静音了，新消息照常起草` : `${name}本来就没静音`;
+  const until = muteUntil(mc.spec);
+  if (!until) return `没看懂时长「${mc.spec}」：写成「静音 2h」「静音 30分钟」「静音 1天」，不写就到今天 24 点`;
+  mute(DIR, o.chat_id, until, name);
+  log('mute', name, fmtUntil(until));
+  return `🔕 ${name}静音到 ${fmtUntil(until)}：这期间的新消息不起草、不出卡（到点自动恢复，静音期间的不补）。提前恢复在卡下说「取消静音」`;
+}
+
 // 在卡片「话题」里的回复不在主消息流里：待处理卡片有话题的，单独拉话题消息
 async function pendingThreadReplies(since) {
-  const ids = [...Object.entries(state.items).filter(([, it]) => ['pending', 'working', 'handled'].includes(it.status) && Date.now() - it.createdAt < 3 * 86400_000).map(([id]) => id),
+  const ids = [...Object.entries(state.items).filter(([, it]) => ['pending', 'working', 'handled', 'grouped'].includes(it.status) && Date.now() - it.createdAt < 3 * 86400_000).map(([id]) => id),
     ...recentDigests()];
   if (!ids.length) return [];
   const cards = [];
@@ -486,15 +535,27 @@ async function guardedSend(item, draftId, { edited = false, typed = false } = {}
 const inThread = (o) => !!o.thread_id || (o.chat_type !== 'p2p' && cfg.groupReplyInThread);
 
 // auto：没等我确认直接发的（判定「直接发」、硬规则也没拦）——结尾带署名；外部会话不自动走网页版，留给我点
-async function sendReply(item, draftId, { edited = false, auto = false } = {}) {
+// resume：重启前发到一半的（状态还是 sending）用同一个幂等键接着发，见 resumeSending
+async function sendReply(item, draftId, { edited = false, auto = false, resume = false } = {}) {
   if (!item.draft?.trim()) return botReply(draftId, '这条没有可发的草稿，先告诉我怎么回。');
-  if (!claim(item, 'sending')) return; // 先占住，连点两次也只发一次
+  if (resume ? item.status !== 'sending' : !claim(item, 'sending')) return; // 先占住，连点两次也只发一次
+  if (!resume) {
+    item.sending = { text: auto ? signed(item.draft, cfg.autoSignature) : item.draft, auto, edited };
+    item.sending.key = outboxKey('reply', item.orig.message_id, draftId, item.sending.text); // 同一张卡发同一句只发一次：超时重发、重启接着发都不会多一条
+  }
   saveState();
-  const text = auto ? signed(item.draft, cfg.autoSignature) : item.draft;
+  ({ auto, edited } = item.sending);
+  const text = item.sending.text;
   const args = ['im', '+messages-reply', '--as', 'user', '--message-id', item.orig.message_id, ...msgArgs(text)]; // 用了 markdown 就按富文本发，飞书排好版
   if (inThread(item.orig)) args.push('--reply-in-thread'); // 群里开话题（配置 group_reply_in_thread）；单聊留在主消息流
   let d, via = '';
-  try { d = await lark(args); } catch (e) {
+  try { d = await deliver(item.sending.key, args, { what: 'reply' }); } catch (e) {
+    if (e instanceof OutboxUnknown) { // 发了 1 小时都没确认：不再发，让我去会话里看
+      item.status = 'unknown';
+      saveState();
+      log('sent', `结果未知 ${item.orig.sender_name} ${item.orig.message_id}`);
+      return botReply(draftId, `⚠️ ${e.message}：[打开原消息](${item.orig.link})`, `unknown:${item.sending.key}`);
+    }
     item.status = 'pending';
     saveState();
     if (!isExternalDenied(e)) throw e;
@@ -540,7 +601,7 @@ async function sendReply(item, draftId, { edited = false, auto = false } = {}) {
   for (const f of via ? [] : item.files || []) {
     const fa = ['im', '+messages-reply', '--as', 'user', '--message-id', item.orig.message_id, '--file', path.basename(f)];
     if (inThread(item.orig)) fa.push('--reply-in-thread');
-    try { const r = await lark(fa, false, path.dirname(f)); state.seen[r.message_id] = Date.now(); sentFiles.push(f); }
+    try { const r = await deliver(outboxKey('reply-file', item.orig.message_id, draftId, f), fa, { cwd: path.dirname(f), what: 'reply-file' }); state.seen[r.message_id] = Date.now(); sentFiles.push(f); }
     catch (e) { log('ERR file', f, e.message); botReply(draftId, `⚠️ 文字已发，文件没发出去：${f}（${e.message.slice(0, 120)}）`).catch(() => {}); }
   }
   recordEvent('sent', { card: draftId, orig: item.orig, chat_id: item.orig.chat_id, text, files: sentFiles, used_memories: item.used_memories || [], message_id: d.message_id, ...(via ? { via } : {}), ...(auto ? { auto: true } : {}) });
@@ -554,8 +615,46 @@ async function sendReply(item, draftId, { edited = false, auto = false } = {}) {
 
 // 没发出去的话和附件：机器人在卡下发成普通消息，手机上也能长按复制 / 转发到原会话（卡片里的字复制不了）
 async function postCopy(cardId, text, files = []) {
-  if (text) await lark(['im', '+messages-reply', '--as', 'bot', '--message-id', cardId, '--text', text], true).catch((e) => log('ERR copy', e.message));
-  for (const f of files) await lark(['im', '+messages-reply', '--as', 'bot', '--message-id', cardId, '--file', path.basename(f)], true, path.dirname(f)).catch((e) => log('ERR copy-file', f, e.message));
+  if (text) await deliver(outboxKey('copy', cardId, text), ['im', '+messages-reply', '--as', 'bot', '--message-id', cardId, '--text', text], { asBot: true, background: true, what: 'copy' }).catch((e) => log('ERR copy', e.message));
+  for (const f of files) await deliver(outboxKey('copy-file', cardId, f), ['im', '+messages-reply', '--as', 'bot', '--message-id', cardId, '--file', path.basename(f)], { asBot: true, cwd: path.dirname(f), background: true, what: 'copy-file' }).catch((e) => log('ERR copy-file', f, e.message));
+}
+
+// ---------- 开群跟进：交给 feishu-orca 建群、接上这条的 Claude 会话 ----------
+// 它扫 <feishu_orca_home>/requests/，建好群写 <id>.done.json。之后群里说话就是在这个会话里吩咐：它把我的话写进这里给的授权文件（fr 照样校验），
+// 终端按办事的环境起（fr、FRA_HOME、换模型的 claude 包装）；这个会话的卡都收起成「转到群里跟」，卡下再说话指去群里，免得两个终端同时续一个会话
+const chatLink = (chatId) => `https://applink.feishu.cn/client/chat/open?openChatId=${chatId}`;
+const GROUP_WAIT_MS = 60_000;
+async function openGroup(item, cardId, cause) {
+  if (!cfg.feishuOrcaHome) return;
+  if (item.group) return botReply(cardId, `已经在群里跟了：[打开群](${chatLink(item.group)})`, cause);
+  if (item.status === 'working' || busySessions.has(item.session)) return botReply(cardId, '这轮还在办，办完再开群', cause);
+  if (!item.session) return botReply(cardId, '这条没有起草会话，开不了群', cause);
+  const o = item.orig, cwd = item.cwd || WORK_DIR, id = `${cardId}-${Date.now()}`;
+  const ctx = `${RUNS}/${id}.group.ctx.json`;
+  fs.writeFileSync(ctx, JSON.stringify({ card: cardId, session: item.session, cwd, authText: '', orig: o, draft: item.draft || '' }));
+  const req = {
+    title: `${o.sender_name}：${cut(item.view?.res?.summary || item.view?.rep?.did || o.content, 24)}`,
+    worktree: cwd === WORKSPACE ? REPO : WORK_DIR, cwd, session: item.session, ctx, // 和办事一样：会话按目录存，得回到起草时的目录才能 --resume
+    launch: { claude: CLAUDE, path: `${REPO}/bin`, env: { FR_CTX: ctx, FRA_HOME: DIR, CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' }, args: ['--disallowedTools', ...EXEC_DENY] }, // 不许绕过 fr 直接发
+    preamble: workPrompt('{{text}}', null, `${cfg.name}在飞书跟进群里说：「{{text}}」`, recentSends(), openCommitments(readCommits(), { session: item.session })),
+    intro: `**${o.sender_name}**${o.chat_name ? `（${o.chat_name}）` : '（私聊）'} ${o.create_time}：\n${cut(o.content, 500)}\n\n${item.draft?.trim() ? `拟回复：${cut(item.draft, 500)}\n\n` : ''}`
+      + `${o.link ? `[打开原消息](${o.link}) · ` : ''}在这里说话就是吩咐，接着起草时的那个会话办；可以以${cfg.name}的身份发消息，规则和在卡下说话一样`,
+  };
+  const dir = path.join(cfg.feishuOrcaHome, 'requests'), file = path.join(dir, `${id}.json`), done = path.join(dir, `${id}.done.json`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(req));
+  let r = null;
+  for (const t0 = Date.now(); !r && Date.now() - t0 < GROUP_WAIT_MS;) { await sleep(500); try { r = JSON.parse(fs.readFileSync(done, 'utf8')); } catch {} }
+  if (!r) { fs.rmSync(file, { force: true }); return botReply(cardId, `⚠️ feishu-orca 一分钟没响应（它在跑吗？日志在 ${cfg.feishuOrcaHome}/bridge.log），没开成群`, cause); }
+  if (r.error) return botReply(cardId, `⚠️ 没开成群：${r.error}`, cause);
+  for (const [k, it] of Object.entries(state.items)) {
+    if (it.session !== item.session) continue;
+    it.group = r.chat_id;
+    if (['pending', 'handled'].includes(it.status)) { it.status = 'grouped'; refreshCard(k, `在群里跟：${req.title}`); }
+  }
+  saveState();
+  log('group', `${o.sender_name} ${cardId} → ${r.chat_id}`);
+  return botReply(cardId, `已开群跟进：[打开群](${chatLink(r.chat_id)})`, cause);
 }
 
 // ---------- 办事：原话交给起草会话，在 Orca 终端里续跑（可围观、可插话）；发消息只能走 bin/fr ----------
@@ -711,7 +810,7 @@ async function waitReport(item, replyTo) {
       }
       const fresh = receipts.filter((x) => x.kind === 'fr-sent').map((x) => fromSend(x.text, { card: null, session: item.session, to: x.to, toName: x.toName, message_id: x.message_id })).filter(Boolean);
       const view = { type: 'report', orig: item.orig, rep, receipts, session: item.session, log: item.work.log };
-      const d = await botReplyCard(replyTo, renderView(view, { pending: [...pendingOf({ session: item.session }), ...fresh.map((r) => `${r.what}（对${r.toName}）`)] }));
+      const d = await botReplyCard(replyTo, renderView(view, { pending: [...pendingOf({ session: item.session }), ...fresh.map((r) => `${r.what}（对${r.toName}）`)] }), `report:${startedAt}`);
       for (const r of fresh) appendCommit({ ...r, card: d.message_id });
       closeWhenIdle(item.work.terminal);
       // 报告卡也是一张能接着说话的卡：有拟回复就能「发」，说别的继续交给同一个会话
@@ -787,7 +886,7 @@ async function learn(item, what, { resume = false } = {}) {
   const o = item.orig;
   const ask = `${what}
 
-只列以后用得上的新信息（人物新事实 / 口径 / 可复用步骤 / 未完事项），已经在【已知信息】或记忆库里的不要重复；没有就返回空数组，别凑。
+只列以后用得上的新信息（人物新事实 / 口径 / 可复用步骤 / 未完事项），已经在【已知信息】或记忆库里的不要重复；没有就返回空数组，别凑。不记上线 / 合并记录（tag、MR、「已上线」）、代码或线上系统能查到的配置和状态（模型版本、权重、白名单成员、余额）、某天的统计或探测数字——这些去仓库和线上查。
 发送人 ${o.sender_name}（open_id ${o.sender_id}）：【已知信息】里没有他本人的单人人物卡，就新建一条 person（title 以姓名开头，entities 写 ["${o.sender_name}","${o.sender_id}"]，一人一条，写他是谁、找我做什么）；有的话只在有新信息时追加。
 sources 写「${o.chat_name || '私聊 ' + o.sender_name}#${o.message_id}」；observed 写今天日期；价格计费、权限白名单、生产操作配方、对外承诺 review=pending，其余 auto。全部中文；key 可以原样记（写清是谁的、做什么用、什么时候给的），但不准外传给别人，除非${cfg.name}明确允许。`;
   const args = ['-p', resume ? ask : `原消息：${o.sender_name}（${o.chat_name || '私聊'} ${o.create_time}）：${o.content}\n\n${ask}`,
@@ -827,7 +926,8 @@ function pump() {
   }
 }
 
-// 起草一批（同一人的连发，按最后一条回复）：上下文 + 预取 + Claude。force=true 时不检查是否已回复、不跳过纯确认（--dry 用）
+// 起草一批（同一人的连发，按最后一条回复）：上下文 + 预取 + Claude。force=true 时不跳过纯确认（--dry 用）
+// 我已经在原会话回过也照样起草出卡：我可能只回了句别的，事还没办（别因为我回了就不出卡）
 async function draftFor(msgs, { force = false } = {}) {
   const m = msgs.at(-1);
   const orig = {
@@ -836,7 +936,6 @@ async function draftFor(msgs, { force = false } = {}) {
     ...(msgs.length > 1 ? { burst: msgs.map((x) => x.message_id) } : {}),
   };
   log('process', `${orig.sender_name} @ ${orig.chat_name || 'p2p'}${msgs.length > 1 ? `（${msgs.length} 条连发）` : ''}: ${cut(orig.content.replace(/\s+/g, ' '), 80)}`); // 正文压成一行，日志好读、报告好脱敏
-  if (!force && await alreadyReplied(m)) return log('skip', '已回复过', m.message_id);
   const ctx = await gatherContext(m);
   if (!force && skipAck(msgs, ctx.msgs, ME)) return log('skip', '纯确认', m.message_id);
   if (!force) react(m.message_id);
@@ -865,6 +964,7 @@ ${pre.text}`;
 async function processBatch(msgs) {
   const todo = msgs.filter((m) => shouldDraft(m, state));
   if (!todo.length) return log('skip', '已有草稿', msgs.at(-1).message_id);
+  if (readMutes(DIR)[todo[0].chat_id]) return log('skip', '会话静音中', todo.at(-1).message_id); // 排队时还没静音
   // 开了直接发：查了 ACK_AFTER_MS 还没查完，先替我回对方一句，别让人干等
   const ack = cfg.autoSend && ACK_AFTER_MS ? setTimeout(() => ackWaiting(todo.at(-1)).catch((e) => log('ERR ack', e.message)), ACK_AFTER_MS) : null;
   let d;
@@ -879,17 +979,16 @@ async function processBatch(msgs) {
   const reasons = holds(d.res, { commands: sessionCommands(d.res.cwd, d.res.session), firstContact: d.firstContact,
     leader: LEADERS.includes(d.orig.sender_name), external: externalChats().has(d.orig.chat_id) });
   d.res.shadow = { category: d.res.category || '其他', proposed: d.res.send_tier, tier: finalTier(d.res, reasons), reasons };
-  // 查的时候我已经亲自回了：卡照样出（查到的东西、接着聊的入口都在），直接收起成「已在原会话回」，我在卡下说话就接着办
+  // 出卡之前我已经亲自回了：卡照样出、按钮照样能点（我可能只回了句别的），卡上标一句我回了什么；不直接发，免得替我再回一遍
   const mine = await myOwnReplies(todo.at(-1));
   if (mine.length) {
-    const id = await postDraft({ orig: d.orig }, d.res);
+    const id = await postDraft({ orig: d.orig }, { ...d.res, replied: cut(mine[0].content, 120) });
     const it = state.items[id];
-    it.status = 'handled';
+    it.replied = true;
     saveState();
     recordEvent('manual-reply', { card: id, orig: it.orig, draft: it.draft || '', actual: mine.slice(0, 3).map((x) => x.content) });
     outcome(id, it, 'self');
-    refreshCard(id, `卡出来之前你已经回了：${cut(mine[0].content, 120)}\n查到的在折叠里；要接着办就在这张卡下说`);
-    return log('handled', `处理期间已回复，卡收起 ${d.orig.sender_name} ${id}`);
+    return log('draft', `出卡前已回复，卡照常出 ${d.orig.sender_name} ${id}`);
   }
   const id = await postDraft({ orig: d.orig }, d.res);
   // 判定「直接发」的：不等我确认，带署名以我的身份发出去，卡片原地改成「已直接发」（我点「发送」的不带署名）
@@ -911,14 +1010,14 @@ async function ackWaiting(m) {
   const text = signed(cfg.ackText, cfg.autoSignature);
   const args = ['im', '+messages-reply', '--as', 'user', '--message-id', m.message_id, '--text', text, ...(m.thread_id ? ['--reply-in-thread'] : [])];
   let d;
-  try { d = await lark(args); } catch (e) { if (isExternalDenied(e)) return log('ack', '外部会话，不先回', m.message_id); throw e; }
+  try { d = await deliver(outboxKey('ack', m.message_id), args, { what: 'ack' }); } catch (e) { if (isExternalDenied(e)) return log('ack', '外部会话，不先回', m.message_id); throw e; }
   state.seen[d.message_id] = Date.now();
   recordEvent('ack', { orig: { message_id: m.message_id, chat_id: m.chat_id, sender_name: m.sender?.name }, chat_id: m.chat_id, text, message_id: d.message_id });
   acks.set(m.message_id, minuteBJ(Date.now()).slice(11));
   log('ack', `先回了 ${m.sender?.name} ${m.message_id}`);
 }
 
-// 待处理的卡：我已经在原会话亲自回了 → 收起（卡上点个 ✅，不再轮询它的话题），并记下「草稿 vs 我实际怎么回的」给每日记忆用
+// 待处理的卡：我已经在原会话亲自回了 → 记下「草稿 vs 我实际怎么回的」给每日记忆用。卡不收起、按钮照样能点（我可能只回了句别的），每张卡只记一次
 async function closeHandled() {
   // 急的承诺（说了「现在 / 马上」）30 分钟还没做：在那张卡下提醒一次
   for (const r of dueReminders(readCommits())) {
@@ -928,19 +1027,16 @@ async function closeHandled() {
   const sent = sentIds(recentEvents());
   let n = 0;
   for (const [id, it] of Object.entries(state.items)) {
-    if (it.status !== 'pending' || !it.orig || it.orig.chat_id === DRAFT_CHAT || Date.now() - it.createdAt > 3 * 86400_000) continue;
+    if (it.status !== 'pending' || it.replied || !it.orig || it.orig.chat_id === DRAFT_CHAT || Date.now() - it.createdAt > 3 * 86400_000) continue;
     let mine;
     try { const { lists, threadId } = await laterMessages(it.orig); mine = handledBy(it.orig, lists.flat(), ME, sent, minuteBJ(it.createdAt), threadId); } catch (e) { log('ERR close', e.message); continue; }
     if (!mine.length || it.status !== 'pending') continue; // 查的时候我可能刚在卡下说了话
-    it.status = 'handled';
+    it.replied = true;
     n++;
     // 私聊里只有引用这条的才算；群里引用/同话题/@ 才算；他后来又出了新卡、我回的是新卡的：actual 空、later 标上（复盘时跳过）
     const own = ownReplies(it, state.items, mine);
     recordEvent('manual-reply', { card: id, orig: it.orig, draft: it.draft || '', actual: own.slice(0, 3).map((x) => x.content), ...(own.length ? {} : { later: true }) });
     outcome(id, it, 'self');
-    if (it.ui) { refreshCard(id, `你回的：${cut(mine[0].content, 120)}`); continue; }
-    lark(['im', 'reactions', 'create', '--as', 'bot', '--params', JSON.stringify({ message_id: id }), '--data', JSON.stringify({ reaction_type: { emoji_type: 'DONE' } })], true)
-      .catch((e) => log('ERR react', e.message));
   }
   // 判了「不用回」、我却自己回了：判错了，记下来进日报（只看一天内的；同一个人后来又出了卡的，回的算那张卡的）
   for (const [id, sk] of Object.entries(state.skipped)) {
@@ -952,7 +1048,7 @@ async function closeHandled() {
     const own = ownReplies({ orig: sk.orig }, state.items, mine);
     if (own.length) recordEvent('manual-reply', { orig: sk.orig, draft: '', skipped: sk.summary, actual: own.slice(0, 3).map((x) => x.content) });
   }
-  if (n) { saveState(); log('handled', `${n} 张卡已在原会话回过，收起`); }
+  if (n) { saveState(); log('handled', `${n} 张卡已在原会话回过，记下草稿 vs 实回（卡不收起）`); }
 }
 
 // 外部会话（以我身份发不了、走过网页版或手动发的）：放手发也要等我
@@ -961,7 +1057,6 @@ const externalChats = () => new Set([
   ...Object.values(state.items).filter((it) => it.status === 'manual').map((it) => it.orig?.chat_id)].filter(Boolean));
 
 // ---------- 卡片按钮：机器人应用的长连接收点击回调（一个应用只能有一个进程在收） ----------
-const clicksSeen = new Set();
 const clickLog = clickWatch();
 function listenClicks() {
   const p = spawn(LARK, ['event', 'consume', 'card.action.trigger', '--as', 'bot'], { env: BOT_ENV, cwd: DIR, stdio: ['pipe', 'pipe', 'pipe'] }); // stdin 不关：关了它就退出
@@ -980,14 +1075,16 @@ function listenClicks() {
 async function onClick(line) {
   let ev; try { ev = JSON.parse(line); } catch { return; }
   const c = parseClick(ev, ME_BOT);
-  if (!c || clicksSeen.has(c.id)) return;
-  clicksSeen.add(c.id);
-  if (c.action === 'task_start' || c.action === 'task_done') return onTaskClick(c).catch((e) => { log('ERR task', e.message); botReply(c.card, `❌ ${e.message}`).catch(() => {}); });
+  if (!c || state.seen[`click:${c.id}`]) return; // 长连接重连会重推，重启后也认得
+  state.seen[`click:${c.id}`] = Date.now();
+  saveState();
+  if (c.action === 'task_start' || c.action === 'task_done') return onTaskClick(c).catch((e) => { log('ERR task', e.message); botReply(c.card, `❌ ${e.message}`, c.id).catch(() => {}); });
   const item = state.items[c.card];
   if (!item) return; // 预览卡、老卡
   if (c.action === 'unwatch') return await unwatch(c.card, item);
   log('click', `${c.action} ${item.orig.sender_name} ${c.card}`);
-  if (c.action === 'task') return addTask(item, c.card, c.note).catch((e) => { log('ERR task', e.message); botReply(c.card, `❌ ${e.message}`).catch(() => {}); });
+  if (c.action === 'group') return openGroup(item, c.card, c.id).catch((e) => { log('ERR group', e.message); botReply(c.card, `❌ 开群没成：${e.message}`, c.id).catch(() => {}); });
+  if (c.action === 'task') return addTask(item, c.card, c.note).catch((e) => { log('ERR task', e.message); botReply(c.card, `❌ ${e.message}`, c.id).catch(() => {}); });
   try {
     if (item.status === 'working') { if (c.note) { (item.queued ||= []).push({ kind: 'say', text: c.note }); saveState(); } return; }
     if (c.action === 'keep') { // 答应了还没做的：交给原会话去做，做完告诉对方
@@ -1017,7 +1114,7 @@ async function onClick(line) {
       const todo = !item.options?.length && item.kind === 'action' && item.view?.res?.proposed_actions?.trim();
       const options = todo ? [{ id: 'todo', label: todo }] : item.options || [];
       const selected = todo ? ['todo'] : c.selected;
-      if (!selected.length) return await botReply(c.card, '先勾选（或在下拉里选）要办的，再点「办勾选项」');
+      if (!selected.length) return await botReply(c.card, '先勾选（或在下拉里选）要办的，再点「办勾选项」', c.id);
       // 卡上的输入框就是最终版：我清空了就是「只办不发」，不退回卡片原来的草稿（回调里没有这个字段的老卡才用原来的）
       const after = String(c.form.draft_after ?? (todo ? item.draft : item.draft_after) ?? '').trim();
       const { authText, intro } = approvePrompt(options, selected, after, item.orig.sender_name);
@@ -1025,11 +1122,11 @@ async function onClick(line) {
       return await work(item, c.card, authText, intro);
     }
     // 吩咐框空着不起办事：只想发就点「发出这句」，有选项就点「办」（空吩咐不等于「全照卡上办」，会把没勾的也做了）
-    if (!c.note) return await botReply(c.card, `先在吩咐框里写要它做什么，再点「${item.kind === 'report' && !item.draft?.trim() ? '接着办' : '照我说的办'}」${item.draft?.trim() ? '；只想把上面那句发出去就点「发出这句」' : ''}`);
+    if (!c.note) return await botReply(c.card, `先在吩咐框里写要它做什么，再点「${item.kind === 'report' && !item.draft?.trim() ? '接着办' : '照我说的办'}」${item.draft?.trim() ? '；只想把上面那句发出去就点「发出这句」' : ''}`, c.id);
     // 吩咐是授权原话（fr 按它校验）；改过的拟发送一起告诉它，但不算授权
     const after = c.draft_after.trim(), afterEdited = !!after && after !== (item.draft_after || item.draft || '').trim();
     return await work(item, c.card, c.note, `${cfg.name}在草稿卡片上点了「照我说的办」，吩咐：「${c.note}」${edited ? `\n他把拟发送改成了：「${draft}」` : ''}${afterEdited ? `\n他把办完发的话改成了：「${after}」` : ''}`);
-  } catch (e) { log('ERR click', e.message); botReply(c.card, `❌ ${e.message}`).catch(() => {}); }
+  } catch (e) { log('ERR click', e.message); botReply(c.card, `❌ ${e.message}`, c.id).catch(() => {}); }
 }
 
 // ---------- 任务：要开发的事记进清单，我自己开会话干 ----------
@@ -1048,7 +1145,7 @@ async function addTask(item, cardId, note = '') {
   if (!d.ok) throw new Error(`建飞书任务失败：${JSON.stringify(d.error).slice(0, 200)}`);
   const task = { id: crypto.randomUUID(), from: cardId, orig: item.orig, ...t, guid: d.data?.guid || d.data?.task?.guid, url: d.data?.url || d.data?.task?.url || '' };
   task.attachments = await attachResources(task.guid, item.orig);
-  const card = await botReplyCard(cardId, taskCard({ ...task, status: 'open' }, item.orig));
+  const card = await botReplyCard(cardId, taskCard({ ...task, status: 'open' }, item.orig), `task:${task.id}`);
   appendTask({ op: 'add', ...task, card: card.message_id });
   log('task', `加了 ${t.title} ← ${item.orig.sender_name} ${cardId}`);
 }
@@ -1174,7 +1271,20 @@ if (clickId > -1) {
   process.exit(0);
 }
 
+// 重启前正在以我身份发的回复：用同一个幂等键接着发——发出去了的飞书不会再发一条，outbox 有回执就直接收尾；
+// 发了 1 小时都没确认的标「结果未知」让我去看。没有 sending 记录的是升级前的老状态，也按结果未知处理
+async function resumeSending(id, item) {
+  log('sent', `接着发重启前没发完的 ${item.orig.sender_name} ${id}`);
+  if (!item.sending?.key) {
+    item.status = 'unknown';
+    saveState();
+    return botReply(id, `⚠️ 助手重启前正在发这条，确认不了发没发出去，别重发，去会话里看一眼：[打开原消息](${item.orig.link})`, 'resume-unknown');
+  }
+  try { await sendReply(item, id, { resume: true }); } catch (e) { log('ERR resume-send', e.message); botReply(id, `❌ ${e.message}`, `resume:${item.sending.key}`).catch(() => {}); }
+}
+
 log('start', `poll=${POLL_MS / 1000}s confirm=${CONFIRM_MS / 1000}s`);
+for (const [id, it] of Object.entries(state.items)) if (it.status === 'sending') resumeSending(id, it).catch((e) => log('ERR resume-send', e.message));
 // 重启前没等完的办事接着等
 for (const [id, it] of Object.entries(state.items)) if (it.status === 'working' && it.work) { busySessions.add(it.session); waitReport(it, id).catch((e) => log('ERR work', e.message)); }
 if (state.queue.length) { log('queue', `恢复 ${state.queue.length} 条待起草`); pump(); }
@@ -1183,3 +1293,4 @@ loop('confirm', pollConfirm, CONFIRM_MS);
 listenClicks();
 loop('close', closeHandled, CLOSE_MS);
 loop('reap', reapWork, REAP_MS);
+loop('outbox', () => outbox.drain(), 30_000); // 草稿群提示当场没发成的，后台接着发

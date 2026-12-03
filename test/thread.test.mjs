@@ -139,3 +139,14 @@ test('报错重开的提示词：接着办、发过的别重发、报告写回�
   assert.match(p, /不要重发/);
   assert.match(p, /\/r\/x\.report\.json/);
 });
+
+test('跟进群里的办事提示词：没有报告文件，结果直接说给他看；不用 fr wait；fr 规则照旧', async () => {
+  const { workPrompt } = await import('../lib/commands.mjs');
+  const p = workPrompt('{{text}}', null, '张三在飞书跟进群里说：「{{text}}」');
+  assert.match(p, /^张三在飞书跟进群里说：「\{\{text\}\}」/);
+  assert.match(p, /fr send --to/);
+  assert.match(p, /没有报告文件/);
+  assert.match(p, /群里不要用 fr wait/);
+  assert.doesNotMatch(p, /Write 把报告/);
+  assert.match(workPrompt('发吧', '/r.json'), /Write 把报告写到 \/r\.json/);
+});

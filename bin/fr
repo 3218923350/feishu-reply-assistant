@@ -15,6 +15,7 @@ import { sendExternal } from '../lib/desktopsend.mjs';
 import { redact } from '../lib/memory/secrets.mjs';
 import { BIN, ConfigError, botEnv, loadConfig } from '../lib/config.mjs';
 import { msgArgs } from '../lib/autosend.mjs';
+import { transient } from '../lib/outbox.mjs';
 import { launcherFor, orcaBin } from '../lib/orca.mjs';
 import { run } from '../lib/run.mjs';
 
@@ -48,6 +49,17 @@ function lark(args, cwd, env = process.env) {
   const txt = (r.stdout || '').trim() || (r.stderr || '').trim();
   let j; try { j = JSON.parse(txt.slice(txt.indexOf('{'))); } catch { j = { ok: false, error: { message: txt.slice(0, 300) } }; }
   return j;
+}
+// 以我身份发：带固定幂等键（飞书同一个键 1 小时内只发一条），超时、网络、限流、服务端错用同一个键再试两次，不会多发
+const RETRY_MS = (process.env.FR_RETRY_MS || '2000,8000').split(',').map(Number);
+function sendOnce(args, key, cwd) {
+  let r;
+  for (let i = 0; ; i++) {
+    r = lark([...args, '--idempotency-key', `fr${key}`], cwd);
+    if (r.ok || i >= RETRY_MS.length || !(r.timeout || transient(JSON.stringify(r.error || '')))) return r;
+    process.stderr.write(`没发成（${r.timeout ? '超时' : JSON.stringify(r.error).slice(0, 120)}），用同一个幂等键再试\n`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RETRY_MS[i]);
+  }
 }
 
 // 收件人 → { kind, id, name }
@@ -114,9 +126,9 @@ if (cmd === 'send') {
   }
   const key = dedupKey(ctx.card, t.id, text);
   if (sentBefore(key)) { console.log(`已经发过（或结果未知），不再重复：${t.name}`); process.exit(0); }
-  const r = lark(sendArgs(t, msgArgs(text))); // 用了 markdown（列表、代码、链接）就按富文本发
+  const r = sendOnce(sendArgs(t, msgArgs(text)), key); // 用了 markdown（列表、代码、链接）就按富文本发
   const base = { key, to: t.id, toName: t.name, text: redact(text, { prefixes: cfg.secretPrefixes }).text, why: opts.why }; // 记录和报告卡上不留明文
-  if (r.timeout) { event({ kind: 'fr-unknown', ...base }); die(4, `发给 ${t.name} 超时，结果未知，不要重发，去会话里核对`); }
+  if (r.timeout) { event({ kind: 'fr-unknown', ...base }); die(4, `发给 ${t.name} 试了 ${RETRY_MS.length + 1} 次都超时，结果未知，不要重发，去会话里核对`); }
   if (!r.ok && /230027/.test(JSON.stringify(r.error || ''))) {
     // 外部会话：改用 Orca 里的网页版飞书发（话题里的回不进话题，只能手动）
     const o = ctx.orig;
@@ -144,7 +156,7 @@ if (cmd === 'send') {
   // 回原消息的带上原消息：助手据此跟随这条开出来的话题（发给别人的不跟）
   event({ kind: 'fr-sent', ...base, message_id: r.data?.message_id, chat_id: r.data?.chat_id, ...(t.kind === 'orig' ? { orig: ctx.orig } : {}) });
   for (const f of opts.file) {
-    const fr2 = lark(sendArgs(t, ['--file', path.basename(f)]), path.dirname(path.resolve(f)));
+    const fr2 = sendOnce(sendArgs(t, ['--file', path.basename(f)]), dedupKey(ctx.card, t.id, f), path.dirname(path.resolve(f)));
     if (fr2.ok) event({ kind: 'fr-sent', key: dedupKey(ctx.card, t.id, f), to: t.id, toName: t.name, text: `📎 ${path.basename(f)}`, message_id: fr2.data?.message_id });
     else process.stderr.write(`文件没发出去：${f} ${JSON.stringify(fr2.error || '').slice(0, 200)}\n`);
   }

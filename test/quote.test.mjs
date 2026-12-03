@@ -59,8 +59,9 @@ esac
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).skipped, {}); // 记过就不再查
 });
 
-// 卡片收起这条路以前没有进程级测试：laterMessages 改成按列表返回后，收起拿到的是嵌套数组、一张都收不起来（单测全过没发现）
-test('出了卡、我在原会话自己回了：卡片收起，记下草稿 vs 我实际怎么回的', () => {
+// 这条路以前没有进程级测试：laterMessages 改成按列表返回后，拿到的是嵌套数组、一张都认不出来（单测全过没发现）
+// 11-09 起我回了卡也不收起：可能只回了句别的，按钮还要能点；只记一次草稿 vs 实回
+test('出了卡、我在原会话自己回了：卡片不收起，记下草稿 vs 我实际怎么回的', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handled-'));
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ name: '张三', open_id: 'ou_me', draft_chat_id: 'oc_draft', auto_react: false }));
   const orig = { message_id: 'om_in', chat_id: 'oc_p', chat_type: 'p2p', sender_id: 'ou_u1', sender_name: '李四', create_time: '2026-10-28 11:30', content: '帮我开一下' };
@@ -76,7 +77,8 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   spawnSync('/bin/bash', ['-c', `FRA_HOME=${dir} HOME=${dir} FRA_LARK=${lark} FRA_ORCA=/nonexistent '${process.execPath}' assistant.mjs & p=$!; for i in $(seq 1 80); do grep -q manual-reply ${dir}/events/*.jsonl 2>/dev/null && break; sleep 0.25; done; kill $p`], { encoding: 'utf8', timeout: 30_000 });
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).items.om_card.status, 'handled');
+  const card = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).items.om_card;
+  assert.deepEqual([card.status, card.replied], ['pending', true]);
   const e = fs.readdirSync(path.join(dir, 'events')).flatMap((f) => fs.readFileSync(path.join(dir, 'events', f), 'utf8').trim().split('\n').map((l) => JSON.parse(l))).find((x) => x.kind === 'manual-reply');
   assert.deepEqual([e.card, e.draft, e.actual], ['om_card', '在开了，稍等', ['开好了']]);
 });

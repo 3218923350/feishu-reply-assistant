@@ -18,7 +18,7 @@ guard AXIsProcessTrusted() else { out(["ok": false, "why": "没有辅助功能�
 guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.electron.lark").first else { out(["ok": false, "why": "飞书客户端没在运行"]) }
 let root = AXUIElementCreateApplication(app.processIdentifier)
 
-// 输入框：AXTextArea，空的时候值是「发送给 <会话名>」加几个零宽字符
+// 输入框：AXTextArea，空的时候值是「发送给 <会话名>」加几个零宽字符（新版飞书前面还多一句「按住 fn 说话」）
 func inputs() -> [AXUIElement] {
   var found: [AXUIElement] = []
   func walk(_ e: AXUIElement, _ d: Int) {
@@ -40,7 +40,8 @@ func state() -> (chat: String, text: String, el: AXUIElement?) {
   let all = inputs()
   let e = all.first { (attr($0, kAXFocusedAttribute) as? Bool) == true } ?? all.first
   guard let el = e else { return ("", "", nil) }
-  let v = clean(str(el, kAXValueAttribute))
+  var v = clean(str(el, kAXValueAttribute))
+  if let r = v.range(of: "发送给 "), norm(String(v[..<r.lowerBound])) == "按住fn说话" { v = String(v[r.lowerBound...]) }
   if v.hasPrefix("发送给 ") && !v.dropFirst(4).contains("\n") { return (String(v.dropFirst(4)), "", el) }
   return ("?", v, el) // 输入框里有字：会话名看不到
 }

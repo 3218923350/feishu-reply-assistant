@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { repliedTo, shouldDraft, watchedThreadReply } from '../lib/inbox.mjs';
+import { pruneSeen, repliedTo, SEEN_TTL_MS, shouldDraft, unseen, watchedThreadReply } from '../lib/inbox.mjs';
 
 const ME = 'ou_me';
 const m = { message_id: 'om_q', chat_type: 'group', create_time: '2026-10-22 21:20', sender: { id: 'ou_u10' }, thread_id: null };
@@ -142,4 +142,17 @@ test('myReplies：「我看看 / 稍等 / 我查一下」这种占位不算回�
   for (const t of ['我看看', '我看一下哈', '稍等', '好 我查下', '收到 我看看', '马上']) assert.deepEqual(myReplies(p2p, [mine({ reply_to: 'om_q', content: t })], ME), [], t);
   assert.equal(myReplies(p2p, [mine({ reply_to: 'om_q', content: '我看看 怀疑是模型自己的内容审核' })], ME).length, 1);
   assert.equal(myReplies(p2p, [mine({ reply_to: 'om_q', content: '我看看' }), mine({ message_id: 'om_r2', reply_to: 'om_q', content: '查清楚了，是 WebSearch 发的 thinking=disabled' })], ME).length, 1);
+});
+
+test('见过的消息记 30 天；删掉的记下 floor，比 floor 早发的消息照样当见过（不会过期后又办一遍）', () => {
+  const now = Date.parse('2026-12-01T12:00:00+08:00');
+  const seen = { om_old: now - SEEN_TTL_MS - 1, om_new: now - 1000 };
+  const floor = pruneSeen(seen, 0, now);
+  assert.deepEqual(Object.keys(seen), ['om_new']);
+  assert.equal(floor, now - SEEN_TTL_MS - 1);
+  const msg = (id, t) => ({ message_id: id, create_time: t });
+  assert.equal(unseen(seen, msg('om_new', '2026-12-01 11:59'), floor), false); // 还记得
+  assert.equal(unseen(seen, msg('om_old', '2026-10-31 09:00'), floor), false); // 忘了，但比 floor 早
+  assert.equal(unseen(seen, msg('om_fresh', '2026-12-01 11:59'), floor), true);
+  assert.equal(pruneSeen(seen, floor + 5, now), floor + 5); // floor 只往后走
 });

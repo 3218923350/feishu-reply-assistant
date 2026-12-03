@@ -268,3 +268,22 @@ test('外部会话：没开 desktop_send 就不碰飞书客户端', () => {
   assert.equal(s.fr('send', '--to', 'orig', '--text', '收到', '--why', '可以直接发').status, 3);
   assert.ok(!/codex|helper/.test(s.calls()));
 });
+
+test('发送超时：用同一个幂等键再试，发成了只记一条回执', () => {
+  const s = setup();
+  // 第一次调用卡住超时以外的方式：返回服务端错，第二次成功
+  fs.writeFileSync(path.join(s.dir, 'lark'), `#!/bin/bash
+echo "$@" >> ${s.dir}/calls.log
+case "$*" in
+  *"+messages-"*) if [ -f ${s.dir}/once ]; then echo '{"ok":true,"data":{"message_id":"om_ok"}}'; else touch ${s.dir}/once; echo '{"ok":false,"error":{"code":99991400,"message":"request trigger frequency limit"}}'; exit 1; fi ;;
+  *) echo '{"ok":true,"data":{}}' ;;
+esac
+`);
+  const r = spawnSync(NODE, [FR, 'send', '--to', 'orig', '--text', '不是 504', '--why', '可以直接发'], { env: { ...s.env, FR_RETRY_MS: '0,0' }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const sends = s.calls().split('\n').filter((l) => l.includes('+messages-reply'));
+  assert.equal(sends.length, 2);
+  const keys = sends.map((l) => l.match(/--idempotency-key (\S+)/)?.[1]);
+  assert.ok(keys[0] && keys[0] === keys[1], sends.join('\n'));
+  assert.equal(s.events().filter((x) => x.kind === 'fr-sent').length, 1);
+});

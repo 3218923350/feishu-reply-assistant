@@ -1,11 +1,12 @@
 #!/usr/bin/env -S node --no-warnings
-// fra：安装和检查。fra setup [--no-start] 一路引导装好；fra doctor 逐项检查；fra doctor --report 生成给 Issue 用的脱敏报告
+// fra：安装和检查。fra setup [--no-start] 一路引导装好；fra doctor 逐项检查；fra doctor --report 生成给 Issue 用的脱敏报告；fra mute / unmute 让助手一段时间不管某个会话
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BIN, botEnv, expandBotEnv, fraHome, loadConfig } from '../lib/config.mjs';
 import { run } from '../lib/run.mjs';
+import { fmtUntil, mute, muteUntil, readMutes, unmute } from '../lib/mute.mjs';
 import { runChecks } from '../lib/setup/checks.mjs';
 import { MEM_SNIPPET, addSnippet, hookCommand, mergeHook } from '../lib/setup/claude.mjs';
 import { initMemoryDir } from '../lib/setup/memdir.mjs';
@@ -183,6 +184,23 @@ async function setup({ noStart = false } = {}) {
   await doctor();
 }
 
+// 会话静音：交给别的 AI 盯着时，助手这段时间不管这个会话（常驻程序每轮读 $FRA_HOME/mutes.json，不用重启）
+function muteCmd(off) {
+  const [chat, spec] = rest, home = fraHome();
+  if (!chat) {
+    const all = Object.entries(readMutes(home));
+    console.log(all.length ? all.map(([id, v]) => `${id}\t到 ${fmtUntil(v.until)}\t${v.name || ''}`).join('\n') : '没有静音中的会话');
+    return;
+  }
+  if (!/^oc_\w+$/.test(chat)) { console.error('会话要写 chat_id（oc_ 开头；私聊也有 oc_ 的 chat_id，草稿卡、lark-cli 的消息里都有）'); process.exitCode = 1; return; }
+  if (off) { console.log(unmute(home, chat) ? `🔔 ${chat} 取消静音` : `${chat} 本来就没静音`); return; }
+  const until = muteUntil(spec);
+  if (!until) { console.error(`看不懂时长「${spec}」：写成 2h / 30m / 1d，不写就到今天 24 点`); process.exitCode = 1; return; }
+  mute(home, chat, until, rest.slice(2).join(' '));
+  console.log(`🔕 ${chat} 静音到 ${fmtUntil(until)}：这期间的新消息不起草、不出卡，到点自动恢复`);
+}
+
 if (cmd === 'doctor') await doctor({ report: rest.includes('--report') });
 else if (cmd === 'setup') await setup({ noStart: rest.includes('--no-start') });
-else { console.log('用法：bin/fra setup [--no-start] | bin/fra doctor [--report]'); if (cmd && cmd !== 'help') process.exitCode = 1; }
+else if (cmd === 'mute' || cmd === 'unmute') muteCmd(cmd === 'unmute');
+else { console.log('用法：bin/fra setup [--no-start] | bin/fra doctor [--report] | bin/fra mute [oc_xxx [2h|30m|1d] [备注]] | bin/fra unmute oc_xxx'); if (cmd && cmd !== 'help') process.exitCode = 1; }

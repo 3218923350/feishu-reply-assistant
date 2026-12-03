@@ -89,6 +89,20 @@ test('who：本人的卡排在提到他的卡前面', async () => {
   assert.equal(who(db, 'u9999qqq').person[0].title, '孙七（七哥）：发版负责人');
 });
 
+test('who：提到他的卡再多，本人的卡也排第一', async () => {
+  const { who } = await import('../../lib/memory/index.mjs');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'wym-who3-'));
+  const put = (file, meta, body) => {
+    fs.mkdirSync(path.join(base, 'people'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'people', file), serializeEntry({ meta: { type: 'person', status: 'active', review: 'auto', updated: '2026-11-12', ...meta }, body }));
+  };
+  for (let i = 0; i < 15; i++) put(`u${i}.md`, { title: `同事${i}：经孙七介绍`, entities: [`同事${i}`, '孙七'] }, '孙七 孙七 孙七\n');
+  put('孙七.md', { title: '孙七：供应商 key 管理人', entities: ['孙七', 'ou_s7'] }, '- 身份\n  - 管供应商合同、key、接入点\n'.repeat(20));
+  const db = openIndex(path.join(base, 'idx.sqlite'));
+  refresh(db, [{ root: 'mine', dir: base }]);
+  assert.equal(who(db, '孙七').person[0].title, '孙七：供应商 key 管理人');
+});
+
 // 同义词由配置给（config.json 的 aliases）
 const CP = [[/model\s*plan|modelplan/i, 'model-plan']];
 

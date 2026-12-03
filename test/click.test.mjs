@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 // 点一次卡片按钮（--click 回放 card.action.trigger 事件），假 lark-cli / claude 记下每次调用：看点了之后发没发、起没起办事、办事拿到的授权是什么
 // 假 claude 被 --resume 起来办事时，把提示词存下来，再照提示词里的报告路径写一份报告
-function click(item, form, action, { state = {}, events = [] } = {}) {
+function click(item, form, action, { state = {}, events = [], config = {}, before = () => {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'click-'));
   fs.mkdirSync(path.join(dir, 'ws')); // 起草会话的目录：办事 --resume 要回到这里
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ name: '张三', open_id: 'ou_me', draft_chat_id: 'oc_draft' }));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ name: '张三', open_id: 'ou_me', draft_chat_id: 'oc_draft', ...(typeof config === 'function' ? config(dir) : config) }));
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ lastPollAt: 0, lastConfirmAt: 0, seen: {}, queue: [],
     items: { om_card: { orig: { message_id: 'om_orig', chat_id: 'oc_p2p', chat_type: 'p2p', sender_id: 'ou_u1', sender_name: '李四', create_time: '2026-10-27 10:00', content: '帮我开一下' },
       session: 's1', cwd: path.join(dir, 'ws'), status: 'pending', createdAt: Date.now(), ui: 'card', ...item } }, ...state }));
@@ -29,6 +29,7 @@ echo "claude $*" >> ${dir}/calls.log
 `, { mode: 0o755 });
   const ev = path.join(dir, 'ev.json');
   fs.writeFileSync(ev, JSON.stringify({ operator_id: 'ou_me', message_id: 'om_card', action_tag: 'button', action_name: action, event_id: 'e1', form_value: JSON.stringify(form) }));
+  before(dir);
   const r = spawnSync(process.execPath, ['assistant.mjs', '--click', ev], { env: { ...process.env, HOME: dir, FRA_HOME: dir, FRA_LARK: lark, FRA_CLAUDE: claude, FRA_ORCA: '/nonexistent' }, encoding: 'utf8', timeout: 60_000 });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const calls = fs.existsSync(path.join(dir, 'calls.log')) ? fs.readFileSync(path.join(dir, 'calls.log'), 'utf8') : '';
@@ -134,4 +135,68 @@ test('被拦下的卡点「让它去办」：起办事，授权写明先办话�
 test('答应了还没做的卡点「我办好了」：承诺关掉，不起办事、不发', () => {
   const r = click({ kind: 'answer', draft: '好，我晚点给你开', status: 'sent', sentText: '好，我晚点给你开' }, {}, 'kept_self', {});
   assert.ok(!r.worked && !r.sentAsMe, r.calls);
+});
+
+test('同一次点击推了两遍（长连接重连 / 助手重启后）：只发一次', () => {
+  const r = click({ kind: 'answer', draft: '直接去门户建 key' }, { draft: '直接去门户建 key', note: '' }, 'send');
+  const st = JSON.parse(fs.readFileSync(path.join(r.dir, 'state.json'), 'utf8'));
+  st.items.om_card.status = 'pending'; // 就算状态被改回待处理，同一个点击也不再处理
+  fs.writeFileSync(path.join(r.dir, 'state.json'), JSON.stringify(st));
+  const again = spawnSync(process.execPath, ['assistant.mjs', '--click', path.join(r.dir, 'ev.json')], { env: { ...process.env, HOME: r.dir, FRA_HOME: r.dir, FRA_LARK: path.join(r.dir, 'lark'), FRA_ORCA: '/nonexistent' }, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(again.status, 0, again.stderr);
+  const calls = fs.readFileSync(path.join(r.dir, 'calls.log'), 'utf8');
+  assert.equal((calls.match(/\+messages-reply --as user/g) || []).length, 1, calls);
+  const log = fs.readFileSync(path.join(r.dir, 'assistant.log'), 'utf8');
+  assert.equal((log.match(/click send/g) || []).length, 1, log); // 第二遍在点击这一层就认出来了，没走到发送
+});
+
+test('点击记录没了（比如老状态）时，同一张卡发同一句也只发一次：outbox 按幂等键认出发过', () => {
+  const r = click({ kind: 'answer', draft: '直接去门户建 key' }, { draft: '直接去门户建 key', note: '' }, 'send');
+  const st = JSON.parse(fs.readFileSync(path.join(r.dir, 'state.json'), 'utf8'));
+  st.items.om_card.status = 'pending';
+  st.seen = {};
+  fs.writeFileSync(path.join(r.dir, 'state.json'), JSON.stringify(st));
+  spawnSync(process.execPath, ['assistant.mjs', '--click', path.join(r.dir, 'ev.json')], { env: { ...process.env, HOME: r.dir, FRA_HOME: r.dir, FRA_LARK: path.join(r.dir, 'lark'), FRA_ORCA: '/nonexistent' }, encoding: 'utf8', timeout: 60_000 });
+  const calls = fs.readFileSync(path.join(r.dir, 'calls.log'), 'utf8');
+  assert.equal((calls.match(/\+messages-reply --as user/g) || []).length, 1, calls);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.dir, 'state.json'), 'utf8')).items.om_card.status, 'sent');
+});
+
+// 假 feishu-orca：后台盯着 requests/，来一个请求就回一个 done，并把请求存下来
+const fakeOrca = (dir, reply = '{"chat_id":"oc_follow"}') => {
+  const req = path.join(dir, 'fo', 'requests');
+  const sh = `for i in $(seq 300); do for f in ${req}/*.json; do case "$f" in *.done.json) continue;; esac; [ -f "$f" ] || continue; d="\${f%.json}.done.json"; [ -f "$d" ] && continue; cp "$f" ${dir}/req.json; echo '${reply}' > "$d"; done; sleep 0.1; done`;
+  spawn('/bin/bash', ['-c', sh], { detached: true, stdio: 'ignore' }).unref();
+};
+const withOrca = (reply) => ({ config: (dir) => ({ feishu_orca_home: path.join(dir, 'fo') }), before: (dir) => fakeOrca(dir, reply) });
+
+test('「开群跟进」：交给 feishu-orca 接上这条的会话（办事的环境、授权文件、群里第一句的办事说明）；卡收起成「转到群里跟」，不起办事、不发', () => {
+  const r = click({ kind: 'answer', draft: '开好了', view: { type: 'draft', res: { kind: 'answer', summary: '开 GPT 模型' } } }, {}, 'group', withOrca());
+  const req = JSON.parse(fs.readFileSync(path.join(r.dir, 'req.json'), 'utf8'));
+  assert.equal(req.session, 's1');
+  assert.equal(req.cwd, path.join(r.dir, 'ws'));
+  assert.equal(req.title, '李四：开 GPT 模型');
+  assert.equal(req.launch.env.FR_CTX, req.ctx);
+  assert.equal(req.launch.env.FRA_HOME, r.dir);
+  assert.equal(req.launch.args[0], '--disallowedTools');
+  assert.ok(req.launch.args.some((a) => /messages-send/.test(a)), req.launch.args);
+  assert.match(req.preamble, /^张三在飞书跟进群里说：「\{\{text\}\}」/);
+  assert.match(req.preamble, /没有报告文件/);
+  assert.doesNotMatch(req.preamble, /Write 把报告/);
+  const ctx = JSON.parse(fs.readFileSync(req.ctx, 'utf8'));
+  assert.equal(ctx.authText, ''); // 群里说了话才有授权
+  assert.equal(ctx.card, 'om_card');
+  const st = JSON.parse(fs.readFileSync(path.join(r.dir, 'state.json'), 'utf8'));
+  assert.equal(st.items.om_card.status, 'grouped');
+  assert.equal(st.items.om_card.group, 'oc_follow');
+  assert.match(r.botSays, /已开群跟进.*openChatId=oc_follow/);
+  assert.ok(!r.worked && !r.sentAsMe, r.calls);
+});
+
+test('「开群跟进」feishu-orca 回了错：说一声，卡不动', () => {
+  const r = click({ kind: 'answer', draft: '开好了' }, {}, 'group', withOrca('{"error":"Orca 里找不到工作树"}'));
+  assert.match(r.botSays, /没开成群：Orca 里找不到工作树/);
+  const st = JSON.parse(fs.readFileSync(path.join(r.dir, 'state.json'), 'utf8'));
+  assert.equal(st.items.om_card.status, 'pending');
+  assert.equal(st.items.om_card.group, undefined);
 });
