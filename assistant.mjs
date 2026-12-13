@@ -17,6 +17,7 @@ import { followupChats, matchFollowup, sentIds, workTitle } from './lib/fr.mjs';
 import { clickWatch, closedCard, draftCard, parseClick, reportCard, taskCard } from './lib/cards.mjs';
 import { finalTier, holds, projectDir, sessionCommands } from './lib/shadow.mjs';
 import { run as runProc } from './lib/run.mjs';
+import { isAuthError, makeLark } from './lib/lark.mjs';
 import { sendExternal } from './lib/desktopsend.mjs';
 import { BIN, ConfigError, botEnv, fill, loadConfig } from './lib/config.mjs';
 import { readJsonl } from './lib/jsonl.mjs';
@@ -137,13 +138,7 @@ const minuteBJ = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 16).
 
 const run = (cmd, args, opts = {}) => runProc(cmd, args, { cwd: DIR, ...opts }); // 起不来 / 超时返回 code=null，不会把助手弄挂
 
-async function lark(args, asBot = false, cwd = DIR) {
-  const r = await run(LARK, args, { env: asBot ? BOT_ENV : process.env, cwd });
-  let j;
-  try { j = JSON.parse(r.out); } catch { throw new Error(`lark-cli ${args.slice(0, 2).join(' ')} 非 JSON 输出: ${(r.err || r.out).slice(0, 300)}`); }
-  if (!j.ok) throw new Error(`lark-cli ${args.slice(0, 2).join(' ')} 失败: ${JSON.stringify(j.error).slice(0, 400)}`);
-  return j.data;
-}
+const lark = makeLark({ run, bin: LARK, dir: DIR, botEnv: BOT_ENV, sleep, log });
 
 // 发消息都走 outbox（lib/outbox.mjs）：固定幂等键、先落盘再发、能重试的错当场重试，超时或重启后再发也不会多出一条
 const outbox = createOutbox({ file: `${DIR}/outbox.json`, call: (args, rec) => lark(args, rec.asBot, rec.cwd || DIR), log });
@@ -1230,9 +1225,10 @@ async function loop(name, fn, ms) {
   for (;;) {
     try { await fn(); fails = 0; } catch (e) {
       log(`ERR ${name}`, e.message);
-      // 授权问题马上提醒；其他错误连续 5 轮才提醒（10-23 草稿群轮询报错一个多小时，我只能从「怎么不回了」发现）
-      const auth = /authorization|token|auth/i.test(e.message);
-      if (auth || ++fails === 5) await alert(`${name} 连续出错：${e.message}`, auth ? 'auth' : name);
+      // 授权问题马上提醒（token_expired 已在 lark() 里重试过一次，仍失败说明真过期/失效）；其他错误连续 5 轮才提醒（10-23 草稿群轮询报错一个多小时，我只能从「怎么不回了」发现）
+      const auth = isAuthError(e);
+      if (auth) await alert(`${name} 授权出错：${e.message}`, 'auth');
+      else if (++fails === 5) await alert(`${name} 连续出错：${e.message}`, name);
     }
     await sleep(ms);
   }
