@@ -54,7 +54,8 @@ cat > "$DPLIST" <<EOF2
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$DLABEL</string>
-  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$(x "$DIR/scripts/daily.sh")</string></array>
+  <key>ProgramArguments</key><array><string>$(x "$NODE")</string><string>$(x "$DIR/scripts/run-daily.mjs")</string></array>
+  <key>WorkingDirectory</key><string>$(x "$DIR")</string>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>30</integer></dict>
   <key>StandardOutPath</key><string>$(x "$FRA_HOME/daily.log")</string>
   <key>StandardErrorPath</key><string>$(x "$FRA_HOME/daily.log")</string>

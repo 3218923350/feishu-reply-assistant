@@ -172,7 +172,19 @@ test('install.sh：服务名取自配置；路径带空格 / & 也能写进 plis
   const plist = fs.readFileSync(path.join(home, 'Library', 'LaunchAgents', 'com.test.fra-never-real.plist'), 'utf8');
   assert.ok(plist.includes('<string>com.test.fra-never-real</string>'));
   assert.ok(plist.includes(fra.replace('&', '&amp;')) && !plist.includes(`${fra}/`.replace(/&amp;/, '&')), plist);
-  assert.ok(fs.existsSync(path.join(home, 'Library', 'LaunchAgents', 'com.test.fra-never-real.daily.plist')));
+  const dailyPlist = fs.readFileSync(path.join(home, 'Library', 'LaunchAgents', 'com.test.fra-never-real.daily.plist'), 'utf8');
+  assert.ok(dailyPlist.includes('scripts/run-daily.mjs'), dailyPlist);
+  assert.ok(!dailyPlist.includes('<string>/bin/bash</string>'), dailyPlist);
+});
+
+test('run-daily.mjs：把参数和退出码原样转给同目录 daily.sh', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-daily-'));
+  fs.copyFileSync('scripts/run-daily.mjs', path.join(dir, 'run-daily.mjs'));
+  fs.writeFileSync(path.join(dir, 'daily.sh'), '#!/bin/bash\necho "got:$*"\nexit 0\n', { mode: 0o755 });
+  const r = spawnSync(process.execPath, [path.join(dir, 'run-daily.mjs'), '2026-12-12'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout.trim(), 'got:2026-12-12');
 });
 
 test('bin/fra setup 不在交互终端里就不跑（不给默认答案替人点头），什么文件都不碰', async () => {
